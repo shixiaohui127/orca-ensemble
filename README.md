@@ -149,10 +149,16 @@ Roles own stable areas; candidates are a pool the lead assigns work to by their 
 
 ### Development
 
+Environment: Node 22 (`.nvmrc` pins the version; CI uses it too).
+
 ```sh
+npm ci                          # install exactly what package-lock.json pins
 npm run typecheck && npm test   # unit tests, including a fake Orca that runs both modes end to end
-npm run watch                    # rebuild dist/ on change; Orca reloads a development plugin
+npm run build                   # rebuild the committed dist/; CI fails if it goes stale
+npm run watch                   # rebuild dist/ on change; Orca reloads a development plugin
 ```
+
+CI (`.github/workflows/ci.yml`) runs on every `pull_request` and `push`: install, typecheck, test, build, then a freshness check that fails if `npm run build` changes the committed `dist/`. It runs with read-only permissions and no secrets.
 
 Layout: `src/worker/` (the plugin worker: hooks, the `agent-team` server, runs, the panel API), `src/cli/agent-team.ts` (the command), `src/shared/` (run model, task board, data flow, prompts in English and Chinese), `src/ui/` (panel, team editor and run report frames, React), `dev/` (static harnesses for the UI with a fake `window.orca`).
 
@@ -280,10 +286,16 @@ orca plugin dev load .        # 第一次需要批准权限
 
 ### 开发
 
+环境要求 Node 22（`.nvmrc` 固定版本，CI 也使用它）。
+
 ```sh
+npm ci                          # 按 package-lock.json 精确安装依赖
 npm run typecheck && npm test   # 单元测试，包括用模拟的 Orca 把两种模式各跑一遍
-npm run watch                    # 改动后重新构建 dist/；Orca 会重载开发中的插件
+npm run build                   # 重新构建入库的 dist/；过期会导致 CI 失败
+npm run watch                   # 改动后重新构建 dist/；Orca 会重载开发中的插件
 ```
+
+CI（`.github/workflows/ci.yml`）在每次 `pull_request` 和 `push` 时运行：安装依赖、类型检查、测试、构建，最后检查 dist/ 新鲜度——如果 `npm run build` 改动了入库的 `dist/` 就会失败。CI 只有只读权限，不含任何密钥。
 
 版本：每个发布版本都有对应的 git tag `vX.Y.Z`，与 `orca-plugin.json` 和 `package.json` 里的版本号一致。发布时同时改这两处的版本号，运行 `npm run build`，提交后打 tag 并推送。
 
