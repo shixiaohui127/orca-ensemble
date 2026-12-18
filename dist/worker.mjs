@@ -459,7 +459,7 @@ function verificationOf(run, task) {
     let rank;
     if (record === void 0 || record.state === "stale") rank = 1;
     else if (record.state === "infra-error") rank = 3;
-    else if (record.state === "invalid") rank = record.invalidReason ? 3 : 2;
+    else if (record.state === "invalid") rank = record.invalidReason || gate.kind === "review" ? 3 : 2;
     else if (record.state === "failed") rank = 2;
     else if (record.state === "passed" && gate.kind === "review") rank = reviewCovers(run, record, task).ok ? 0 : 2;
     else if (record.state === "waived") rank = waiverShaped(record.waiver) ? 0 : 2;
@@ -630,10 +630,12 @@ var severityMalformed = (findings) => {
   return findings.some((item) => {
     if (item === null || typeof item !== "object") return true;
     const severity = item.severity;
-    return severity !== "blocker" && severity !== "high" && severity !== "medium" && severity !== "low";
+    if (severity !== "blocker" && severity !== "high" && severity !== "medium" && severity !== "low") return true;
+    const resolved = item.resolved;
+    return typeof resolved !== "boolean";
   });
 };
-var MALFORMED_REASONS = ["malformed-finding", "malformed-waiver", "malformed-applies"];
+var MALFORMED_REASONS = ["malformed-finding", "malformed-waiver", "malformed-applies", "malformed-state"];
 function statusFor(run) {
   const quality = run.quality;
   if (quality.runs.some((entry) => entry.state === "invalid" && entry.invalidReason !== void 0)) return "needs-human";
@@ -673,7 +675,7 @@ var countFindings = (records) => {
     if (!Array.isArray(record.findings)) continue;
     for (const finding of record.findings) {
       if (finding === null || typeof finding !== "object") continue;
-      if (finding.resolved) continue;
+      if (finding.resolved === true) continue;
       if (finding.severity === "blocker" || finding.severity === "high" || finding.severity === "medium" || finding.severity === "low") {
         counts[finding.severity] += 1;
       }
@@ -764,7 +766,11 @@ function normalizeQuality(quality) {
     const malformedFinding = !malformedWaiver && severityMalformed(record.findings);
     const unknownState = !GATE_STATES.includes(record.state);
     const carried = record.state === "invalid" && typeof record.invalidReason === "string" && MALFORMED_REASONS.includes(record.invalidReason) ? record.invalidReason : void 0;
-    const invalidReason = malformedWaiver ? "malformed-waiver" : malformedFinding ? "malformed-finding" : carried;
+    const invalidReason = malformedWaiver ? "malformed-waiver" : malformedFinding ? "malformed-finding" : (
+      // QA round 8 (medium ②): an unknown gate state is its own
+      // malformation — the reason survives re-normalize via `carried`.
+      unknownState ? "malformed-state" : carried
+    );
     const seq = typeof record.seq === "number" && Number.isFinite(record.seq) ? record.seq : 0;
     const waiverOk = waiverShaped(record.waiver);
     return {
@@ -782,7 +788,9 @@ function normalizeQuality(quality) {
       by: typeof record.by === "string" && record.by ? record.by : typeof record.agentId === "string" && record.agentId ? record.agentId : "plugin",
       startedAt: typeof record.startedAt === "string" ? record.startedAt : "",
       evidence: Array.isArray(record.evidence) ? record.evidence : [],
-      findings
+      findings,
+      // QA round 8 (low): carry raw diagnostics through re-normalize.
+      findingsRaw: Array.isArray(record.findingsRaw) ? record.findingsRaw : void 0
     };
   });
   const evidence = (Array.isArray(q.evidence) ? q.evidence : []).filter((item) => item !== null && typeof item === "object").map((item) => {

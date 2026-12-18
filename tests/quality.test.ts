@@ -1677,9 +1677,9 @@ describe("round 7 QA: findings shapes, invalid routing, garbage-proof evaluators
   });
 
   it("invariant: no JSON garbage in GateRun/Evidence/Finding/GateSpec fields can crash the evaluators (全函数)", () => {
-    const GARBAGE: unknown[] = [null, 42, "junk", true, {}, { a: { b: [{ c: 42 }] } }, [], ["x"], [{}], [{ severity: { deep: true } }]];
+    const GARBAGE: unknown[] = [null, 42, "junk", true, {}, { a: { b: [{ c: 42 }] } }, [], ["x"], [{}], [{ severity: { deep: true } }], "true", "false", 0, 1];
     const injections: { label: string; apply: (run: Run) => Run }[] = [];
-    const runFields = ["id", "seq", "gateId", "kind", "taskId", "taskRevision", "digest", "state", "by", "startedAt", "finishedAt", "exitCode", "durationMs", "summary", "evidence", "findings", "waiver", "independence", "invalidReason"] as const;
+    const runFields = ["id", "seq", "gateId", "kind", "taskId", "taskRevision", "digest", "state", "by", "startedAt", "finishedAt", "exitCode", "durationMs", "summary", "evidence", "findings", "findingsRaw", "waiver", "independence", "invalidReason"] as const;
     for (const field of runFields)
       for (const garbage of GARBAGE)
         injections.push({
@@ -1733,5 +1733,101 @@ describe("round 7 QA: findings shapes, invalid routing, garbage-proof evaluators
         expect(["pass", "fail", "needs-human"], `${label} (normalized)`).toContain(auditDelivery({ ...raw, quality: normalized }, at(9)).verdict);
       }
     }
+  });
+});
+
+describe("round 8 QA: resolved boolean-only, malformed-state, review invalid routing", () => {
+  // QA round 8 probe set: every junk `resolved` value on a HIGH finding must
+  // fail closed on BOTH the live and the persisted path — the old truthy
+  // `if (finding.resolved) continue` made "true"/1/{}/[] silently pass.
+  const RESOLVED_JUNK: unknown[] = ["true", "false", 1, 0, {}, [], null, undefined];
+
+  it("non-boolean `resolved` is malformed AND unresolved on the LIVE path — never passes (blocker)", () => {
+    for (const [index, resolved] of RESOLVED_JUNK.entries()) {
+      const run = clean(gated(allDone()));
+      const bad = applyGateResult(
+        run,
+        result({ state: "passed", summary: "looks resolved", findings: [{ id: "F1", severity: "high", problem: "leak", resolved }] as unknown as GateResultInput["findings"] }),
+        at(5),
+      );
+      const invalid = bad.run.quality!.runs.filter((entry) => entry.state === "invalid");
+      expect(invalid, `resolved#${index} (${String(resolved)})`).toHaveLength(1);
+      expect(invalid[0]?.invalidReason, `resolved#${index} (${String(resolved)})`).toBe("malformed-finding");
+      expect(qualityStatus(bad.run), `resolved#${index} (${String(resolved)})`).toBe("needs-human");
+      expect(runFinished(bad.run), `resolved#${index} (${String(resolved)})`).toBe(false);
+      expect(auditDelivery(bad.run, at(6)).verdict, `resolved#${index} (${String(resolved)})`).toBe("needs-human");
+    }
+    // Boolean `resolved` keeps working: true resolves, false blocks.
+    const withFalse = { ...applyGateResult(clean(gated(allDone())), result({ state: "passed", summary: "open leak", findings: [{ id: "F1", severity: "high", problem: "leak", resolved: false }] }), at(5)).run, round: 2 };
+    expect(qualityStatus(withFalse)).not.toBe("needs-human");
+    expect(auditDelivery(withFalse, at(6)).verdict).toBe("fail");
+    expect(runFinished(withFalse)).toBe(false);
+    const withTrue = { ...applyGateResult(clean(gated(allDone())), result({ state: "passed", summary: "fixed leak", findings: [{ id: "F1", severity: "high", problem: "leak", resolved: true }] }), at(5)).run, round: 2 };
+    expect(auditDelivery(withTrue, at(6)).verdict).toBe("pass");
+    expect(runFinished(withTrue)).toBe(true);
+  });
+
+  it("non-boolean `resolved` is malformed AND unresolved on the PERSISTED path — never passes (blocker)", () => {
+    for (const [index, resolved] of RESOLVED_JUNK.entries()) {
+      const quality = normalizeQuality({
+        version: 1, outOfScope: [], allowedArtifacts: [], gates: [TYPECHECK, TEST],
+        runs: [record({ state: "passed", summary: "looks resolved", findings: [{ id: "F1", severity: "high", problem: "leak", resolved } as unknown as GateRun["findings"][number]] })],
+        evidence: [], repairs: [], budget: { max: 3, used: 0 }, status: "active",
+      });
+      expect(quality, `resolved#${index} (${String(resolved)})`).not.toBeNull();
+      expect(quality!.runs[0]?.state, `resolved#${index} (${String(resolved)})`).toBe("invalid");
+      expect(quality!.runs[0]?.invalidReason, `resolved#${index} (${String(resolved)})`).toBe("malformed-finding");
+      const run = { ...clean(gated(allDone())), quality };
+      expect(auditDelivery(run, at(9)).verdict, `resolved#${index} (${String(resolved)})`).toBe("needs-human");
+      expect(runFinished(run), `resolved#${index} (${String(resolved)})`).toBe(false);
+    }
+  });
+
+  it("unknown gate state is a protocol malformation: invalid + malformed-state, needs-human, unrepairable (medium ②)", () => {
+    const base = clean(gated(allDone()));
+    const bad = applyGateResult(base, result({ state: "done-ish" as unknown as GateResultInput["state"], summary: "trust me" }), at(5));
+    const stored = bad.run.quality!.runs.find((entry) => entry.state === "invalid");
+    expect(stored?.state).toBe("invalid");
+    expect(stored?.invalidReason).toBe("malformed-state");
+    expect(qualityStatus(bad.run)).toBe("needs-human");
+    expect(verificationOf(bad.run, bad.run.tasks[0]!)).toBe("needs-human");
+    const repair = requestRepair(bad.run, "T1", { gateRunId: "G1" }, at(10));
+    expect(repair.action).toBe("needs-human");
+    expect(repair.run.quality!.budget.used).toBe(0);
+    const persisted = normalizeQuality({ ...bad.run.quality!, status: "active" })!;
+    expect(persisted.runs.find((entry) => entry.state === "invalid")?.state).toBe("invalid");
+    expect(persisted.runs.find((entry) => entry.state === "invalid")?.invalidReason).toBe("malformed-state");
+  });
+
+  it("a review-gate bare invalid is needs-human everywhere, including verificationOf (medium ②a)", () => {
+    const reviewGate: GateSpec = { id: "security-review", kind: "review", title: "Security review", required: true, applies: { files: ["src/"] }, source: "lead" };
+    const base = clean(gated(allDone()));
+    const run = {
+      ...base,
+      quality: normalizeQuality({
+        ...base.quality!,
+        gates: [...base.quality!.gates, reviewGate],
+        runs: [...base.quality!.runs, { ...record({ id: "GR2", seq: 8, gateId: "security-review", state: "invalid", summary: "reviewer crashed" }), invalidReason: undefined }],
+        status: "active",
+      })!,
+    };
+    expect(verificationOf(run, run.tasks[0]!)).toBe("needs-human");
+    expect(qualityStatus(run)).toBe("needs-human");
+    expect(auditDelivery(run, at(9)).verdict).toBe("needs-human");
+    expect(requestRepair(run, "T1", { gateRunId: "GR2" }, at(10)).action).toBe("needs-human");
+    expect(runFinished(run)).toBe(false);
+  });
+
+  it("raw diagnostics survive: findingsRaw keeps dropped non-object entries without changing the verdict (low)", () => {
+    const junkFindings = [{ id: "F1", severity: "high", problem: "real", resolved: false }, "junk entry", 42, null] as unknown as GateResultInput["findings"];
+    const bad = applyGateResult(clean(gated(allDone())), result({ state: "passed", summary: "mixed", findings: junkFindings }), at(5));
+    const stored = bad.run.quality!.runs.find((entry) => entry.state === "invalid")!;
+    expect(stored.state).toBe("invalid");
+    expect(stored.findingsRaw).toEqual([{ id: "F1", severity: "high", problem: "real", resolved: false }, "junk entry", 42, null]);
+    const roundTripped = normalizeQuality({ ...bad.run.quality!, status: "active" })!;
+    expect(roundTripped.runs.find((entry) => entry.state === "invalid")?.findingsRaw).toEqual(stored.findingsRaw);
+    // A clean result carries no findingsRaw noise.
+    const ok = applyGateResult(clean(gated(allDone())), result({ state: "passed", summary: "clean" }), at(5));
+    expect(ok.run.quality!.runs.every((entry) => entry.findingsRaw === undefined)).toBe(true);
   });
 });

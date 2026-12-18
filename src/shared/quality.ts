@@ -88,11 +88,15 @@ export interface GateRun {
   summary: string;
   evidence: string[];
   findings: Finding[];
+  /** QA round 8 (low): untouched raw findings entries — diagnostics only,
+   * never consulted by routing; keeps the sanitized `findings` auditable. */
+  findingsRaw?: unknown[];
   waiver?: { by: "user"; reason: string; at: string };
   independence?: ReviewerIndependence;
   // v1.2 (B/D) + QA round 7 (High): derived protocol-malformation marker —
-  // never self-reported. malformed-applies is reserved for the S2 ingress.
-  invalidReason?: "malformed-finding" | "malformed-waiver" | "malformed-applies";
+  // never self-reported. malformed-applies is reserved for the S2 ingress;
+  // malformed-state covers unknown gate states (QA round 8, medium ②).
+  invalidReason?: "malformed-finding" | "malformed-waiver" | "malformed-applies" | "malformed-state";
 }
 
 export interface RepairRecord {
@@ -544,10 +548,12 @@ export function verificationOf(run: Run, task: BoardTask): TaskVerification["sta
     let rank: number;
     if (record === undefined || record.state === "stale") rank = 1;
     else if (record.state === "infra-error") rank = 3;
-    // v1.2 (B) + QA round 7 (High): a MALFORMED record waits for a human; a
-    // bare invalid (scope breach, no malformed-* marker) is repairable and
-    // routes like a plain failure.
-    else if (record.state === "invalid") rank = record.invalidReason ? 3 : 2;
+    // v1.2 (B) + QA round 7 (High) + QA round 8 (medium ②a): a MALFORMED
+    // record waits for a human, and so does ANY invalid on a review gate —
+    // reviewer rejections need a human, they are not "fail retryable". A
+    // bare invalid (scope breach, no malformed-* marker) on a non-review
+    // gate is repairable and routes like a plain failure.
+    else if (record.state === "invalid") rank = record.invalidReason || gate.kind === "review" ? 3 : 2;
     else if (record.state === "failed") rank = 2;
     else if (record.state === "passed" && gate.kind === "review") rank = reviewCovers(run, record, task).ok ? 0 : 2;
     // B2: a waived result without a shape-valid waiver object proves nothing.
@@ -819,7 +825,13 @@ const severityMalformed = (findings: unknown): boolean => {
   return findings.some((item) => {
     if (item === null || typeof item !== "object") return true;
     const severity = (item as { severity?: unknown }).severity;
-    return severity !== "blocker" && severity !== "high" && severity !== "medium" && severity !== "low";
+    if (severity !== "blocker" && severity !== "high" && severity !== "medium" && severity !== "low") return true;
+    // QA round 8 (Blocker): `resolved` accepts booleans only. Anything else
+    // ("true"/1/{}/[]/null/undefined) is a protocol malformation AND counts
+    // as unresolved — the old truthy `if (finding.resolved) continue` made
+    // "true"/1/{}/[] silently pass (live and persisted diverged).
+    const resolved = (item as { resolved?: unknown }).resolved;
+    return typeof resolved !== "boolean";
   });
 };
 
@@ -827,7 +839,7 @@ const severityMalformed = (findings: unknown): boolean => {
 // requestRepair — a record carrying one of these is a protocol breach that
 // only a human can clear; a bare invalid (no reason) is a repairable scope
 // breach that routes like a plain failure.
-const MALFORMED_REASONS: readonly string[] = ["malformed-finding", "malformed-waiver", "malformed-applies"];
+const MALFORMED_REASONS: readonly string[] = ["malformed-finding", "malformed-waiver", "malformed-applies", "malformed-state"];
 const malformedRecord = (record: GateRun): boolean => record.state === "invalid" && record.invalidReason !== undefined && MALFORMED_REASONS.includes(record.invalidReason);
 
 /** QA round 7 (Blocker) companion: storage sanitizer — keeps diagnostics
@@ -852,7 +864,9 @@ const evidenceIds = (evidence: unknown): string[] =>
  */
 const normalizedLiveState = (input: GateResultInput): { state: GateState; invalidReason?: GateRun["invalidReason"] } => {
   if (severityMalformed(input.findings)) return { state: "invalid", invalidReason: "malformed-finding" };
-  if (!GATE_STATES.includes(input.state as GateState)) return { state: "invalid" };
+  // v1.2 (B) + QA round 8 (medium ②): an unknown gate state is a protocol
+  // malformation, not a repairable breach — it waits for a human.
+  if (!GATE_STATES.includes(input.state as GateState)) return { state: "invalid", invalidReason: "malformed-state" };
   return { state: input.state };
 };
 
@@ -901,6 +915,7 @@ export function applyGateResult(run: Run, input: GateResultInput, now: string): 
       summary: input.summary ?? existing.summary,
       evidence: [...new Set([...existing.evidence, ...evidenceIds(input.evidence)])],
       findings: findingsSanitized(input.findings) ?? existing.findings,
+      findingsRaw: Array.isArray(input.findings) ? [...input.findings] : existing.findingsRaw,
       independence: input.independence ?? existing.independence,
       waiver:
         input.state === "waived"
@@ -953,6 +968,7 @@ export function applyGateResult(run: Run, input: GateResultInput, now: string): 
       summary: input.summary ?? "",
       evidence: evidenceIds(input.evidence),
       findings: findingsSanitized(input.findings) ?? [],
+      findingsRaw: Array.isArray(input.findings) ? [...input.findings] : undefined,
       independence: input.independence,
       waiver:
         input.state === "waived" && input.by === "user"
@@ -1155,7 +1171,9 @@ const countFindings = (records: GateRun[]): DeliveryAudit["findings"] => {
     if (!Array.isArray(record.findings)) continue; // QA round 7: junk-safe
     for (const finding of record.findings) {
       if (finding === null || typeof finding !== "object") continue;
-      if (finding.resolved) continue;
+      // QA round 8 (Blocker): strict boolean — "true"/1/{}/[] count as
+      // UNRESOLVED here (conservative), matching the malformed routing above.
+      if (finding.resolved === true) continue;
       if (finding.severity === "blocker" || finding.severity === "high" || finding.severity === "medium" || finding.severity === "low") {
         counts[finding.severity] += 1;
       }
@@ -1519,7 +1537,11 @@ export function normalizeQuality(quality: unknown): RunQuality {
       ? "malformed-waiver"
       : malformedFinding
         ? "malformed-finding"
-        : carried;
+        : // QA round 8 (medium ②): an unknown gate state is its own
+          // malformation — the reason survives re-normalize via `carried`.
+          unknownState
+          ? "malformed-state"
+          : carried;
     // H6: legacy records may miss structural fields — fill them (fail-closed:
     // a record without a usable state is invalid, not passed).
     const seq = typeof record.seq === "number" && Number.isFinite(record.seq) ? record.seq : 0;
@@ -1540,6 +1562,8 @@ export function normalizeQuality(quality: unknown): RunQuality {
       startedAt: typeof record.startedAt === "string" ? record.startedAt : "",
       evidence: Array.isArray(record.evidence) ? record.evidence : [],
       findings,
+      // QA round 8 (low): carry raw diagnostics through re-normalize.
+      findingsRaw: Array.isArray(record.findingsRaw) ? record.findingsRaw : undefined,
     };
   }) as GateRun[];
   const evidence = (Array.isArray(q.evidence) ? q.evidence : [])
