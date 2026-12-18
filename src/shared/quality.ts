@@ -335,6 +335,8 @@ export function resolveGates(
   const add = (input: GateSpec): void => {
     if (!input?.id || !input.kind) return;
     if (input.kind === "command" && !input.command) return;
+    const requestedTimeout = typeof input.timeoutMs === "number" && Number.isFinite(input.timeoutMs) ? input.timeoutMs : DEFAULT_TIMEOUT_MS;
+    const clampedTimeout = Math.min(Math.max(requestedTimeout, 1), MAX_TIMEOUT_MS);
     // B3 (QA round 3): an id may only be reused by an identical declaration —
     // first-in-wins would silently drop a required gate, so conflicts throw.
     // B1 (QA round 4): "identical" means the FULL semantic declaration — kind,
@@ -342,15 +344,14 @@ export function resolveGates(
     // match would let a redeclaration silently downgrade a required gate.
     const existing = gates.find((gate) => gate.id === input.id);
     if (existing) {
-      const clampedTimeout = Math.min(Math.max(input.timeoutMs ?? DEFAULT_TIMEOUT_MS, 1), MAX_TIMEOUT_MS);
       const same =
         existing.kind === input.kind &&
         (input.kind !== "command" || existing.command === input.command) &&
         (input.kind !== "acceptance" || existing.commandGateId === input.commandGateId) &&
         (input.required !== false) === existing.required &&
         clampedTimeout === existing.timeoutMs &&
-        JSON.stringify(input.applies ?? null) === JSON.stringify(existing.applies ?? null) &&
-        (input.title === undefined || input.title === existing.title) &&
+        canonicalApplies(input.applies) === canonicalApplies(existing.applies) &&
+        (input.title === undefined || (existing.title ?? "").trim() === String(input.title).trim()) &&
         (input.source === undefined || input.source === existing.source);
       if (!same) {
         throw new Error(`resolveGates: gate id "${input.id}" is declared twice with conflicting definitions (${existing.kind} vs ${input.kind})`);
@@ -362,9 +363,10 @@ export function resolveGates(
     }
     gates.push({
       ...input,
-      title: input.title?.trim() ? clip(input.title) : clip(input.id),
+      title: typeof input.title === "string" && input.title.trim() ? clip(input.title.trim()) : clip(input.id),
       required: input.required !== false,
-      timeoutMs: Math.min(Math.max(input.timeoutMs ?? DEFAULT_TIMEOUT_MS, 1), MAX_TIMEOUT_MS),
+      applies: sanitizeApplies(input.applies),
+      timeoutMs: clampedTimeout,
     });
   };
   for (const gate of team?.gates ?? []) add(gate);
@@ -539,8 +541,8 @@ export function verificationOf(run: Run, task: BoardTask): TaskVerification["sta
     else if (record.state === "infra-error") rank = 3;
     else if (record.state === "failed" || record.state === "invalid") rank = 2;
     else if (record.state === "passed" && gate.kind === "review") rank = reviewCovers(run, record, task).ok ? 0 : 2;
-    // B2: a waived result without its waiver object proves nothing.
-    else if (record.state === "waived") rank = record.waiver ? 0 : 2;
+    // B2: a waived result without a shape-valid waiver object proves nothing.
+    else if (record.state === "waived") rank = waiverShaped(record.waiver) ? 0 : 2;
     else rank = record.state === "passed" ? 0 : 1;
     worst = Math.max(worst, rank);
   }
@@ -569,10 +571,20 @@ export function runLevelGateResults(run: Run): { gate: GateSpec; record: GateRun
     .map((gate) => ({ gate, record: latestRun(nullRecords, gate.id) }));
 }
 
+/** QA round 5 (B1): a waiver is only a waiver when it is shape-valid per §3.2 — user-attributed, non-empty reason, parseable time. Anything else proves nothing. */
+const waiverShaped = (waiver: GateRun["waiver"]): waiver is NonNullable<GateRun["waiver"]> =>
+  typeof waiver === "object" &&
+  waiver !== null &&
+  waiver.by === "user" &&
+  typeof waiver.reason === "string" &&
+  waiver.reason.trim().length > 0 &&
+  typeof waiver.at === "string" &&
+  !Number.isNaN(Date.parse(waiver.at));
+
 const gateResultSatisfied = (record: GateRun | undefined): boolean =>
   record !== undefined &&
   isTerminal(record) &&
-  (record.state === "passed" || (record.state === "waived" && record.waiver !== undefined));
+  (record.state === "passed" || (record.state === "waived" && waiverShaped(record.waiver)));
 
 const runLevelSatisfied = (entry: { record: GateRun | undefined }): boolean => gateResultSatisfied(entry.record);
 
@@ -611,7 +623,11 @@ export function dispatchableGates(run: Run): BoardTask[] {
 export const qualityBlocksFinish = (run: Run): boolean =>
   gatesOn(run) &&
   (pendingGates(run).length > 0 ||
+    // B2 (QA round 5): finish follows the DERIVED status — a stored "active"
+    // cannot hide a protocol breach the predicates would re-derive as
+    // needs-human; a persisted needs-human stays blocking until re-derived clean.
     run.quality!.status === "needs-human" ||
+    qualityStatus(run) === "needs-human" ||
     // B1: a queued/running gate run means a verdict is still being formed.
     activeGateRuns(run).length > 0 ||
     // B1: unsatisfied required run-level gates block the delivery.
@@ -774,8 +790,8 @@ function statusFor(run: Run): Exclude<QualityStatus, "off"> {
       const record = latestRun(records, gate.id);
       if (record?.state === "infra-error") return "needs-human";
       if (gate.kind === "review" && record?.state === "failed") return "needs-human";
-      // B2: a waiver without its waiver object is a protocol violation.
-      if (record?.state === "waived" && !record.waiver) return "needs-human";
+      // B2: a waiver without a shape-valid waiver object is a protocol violation.
+      if (record?.state === "waived" && !waiverShaped(record.waiver)) return "needs-human";
     }
   }
   // QA round 3: an infra error or a waiver-protocol breach on any required
@@ -785,7 +801,7 @@ function statusFor(run: Run): Exclude<QualityStatus, "off"> {
     const pair = entry as { record: GateRun | undefined; bound?: GateRun | undefined };
     const records: (GateRun | undefined)[] = pair.bound === undefined ? [pair.record] : [pair.record, pair.bound];
     if (records.some((record) => record?.state === "infra-error")) return "needs-human";
-    if (records.some((record) => record?.state === "waived" && !record.waiver)) return "needs-human";
+    if (records.some((record) => record?.state === "waived" && !waiverShaped(record.waiver))) return "needs-human";
   }
   // B2 (QA round 3, PM ruling): while blocked with nothing dispatchable, the
   // status names what the run waits on — the S2 run-level gate executor reads it.
@@ -990,6 +1006,10 @@ export function auditDelivery(run: Run, now: string): DeliveryAudit {
           violations.push(text);
           row?.gaps.push(text);
         }
+      } else if (record.state === "waived" && !waiverShaped(record.waiver)) {
+        const gap = `${task.id}: review gate ${gate.id} was waived without a waiver`;
+        violations.push(gap);
+        tasks.find((entry) => entry.id === task.id)?.gaps.push(gap);
       } else if (record.state !== "waived") {
         const gap = `${task.id}: review gate ${gate.id} ended as ${record.state}`;
         violations.push(gap);
@@ -1066,7 +1086,7 @@ export function auditDelivery(run: Run, now: string): DeliveryAudit {
       needsHuman = true;
       violations.push(`acceptance "${gate.title}" (${gate.id}) hit an infra error`);
     } else if (record!.state === "failed" || record!.state === "invalid") violations.push(`acceptance "${gate.title}" (${gate.id}) ${record!.state}`);
-    else if (record!.state === "waived" && !record!.waiver) violations.push(`acceptance "${gate.title}" (${gate.id}) was waived without a waiver`);
+    else if (record!.state === "waived" && !waiverShaped(record!.waiver)) violations.push(`acceptance "${gate.title}" (${gate.id}) was waived without a waiver`);
     else {
       // QA round 4 (B1): the acceptance's own record is satisfied (passed or a
       // valid waiver) — its bound command must satisfy the SAME predicate, the
@@ -1199,6 +1219,24 @@ export function traceQuality(before: Run | null, after: Run): NewEvent[] {
 // Normalization
 // ---------------------------------------------------------------------------
 
+/** GateApplies is order-insensitive (gateApplies uses membership/prefix tests), so identity compares sort, dedupe, and canonically order keys (QA round 5, Medium). */
+const sanitizeApplies = (applies: GateSpec["applies"]): GateSpec["applies"] => {
+  if (applies === undefined || applies === null || typeof applies !== "object") return undefined;
+  const list = (values: unknown): string[] | undefined =>
+    Array.isArray(values) && values.every((item) => typeof item === "string") ? [...new Set(values as string[])] : undefined;
+  const files = list(applies.files);
+  const roles = list(applies.roles);
+  if (files === undefined && roles === undefined) return undefined;
+  return { ...(files !== undefined ? { files } : {}), ...(roles !== undefined ? { roles } : {}) };
+};
+const canonicalApplies = (applies: GateSpec["applies"]): string => {
+  const clean = sanitizeApplies(applies);
+  return JSON.stringify({
+    files: clean?.files === undefined ? null : [...clean.files].sort(),
+    roles: clean?.roles === undefined ? null : [...clean.roles].sort(),
+  });
+};
+
 /** Maps legacy shapes onto the §3.2 contract so old runs stay readable. */
 export function normalizeQuality(quality: unknown): RunQuality {
   const q = (typeof quality === "object" && quality !== null ? quality : {}) as Record<string, unknown>;
@@ -1213,19 +1251,25 @@ export function normalizeQuality(quality: unknown): RunQuality {
     const record = entry as Record<string, unknown>;
     const findings = (Array.isArray(record.findings) ? record.findings : []).map((item) => {
       const finding = item as Record<string, unknown>;
-      const severity = finding.severity === "blocker" || finding.severity === "high" || finding.severity === "medium" || finding.severity === "low" ? finding.severity : "low";
+      // QA round 5 (self-adversarial): an unknown severity escalates to high —
+      // it must never downgrade a finding out of the blocker/high violation set.
+      const severity = finding.severity === "blocker" || finding.severity === "high" || finding.severity === "medium" || finding.severity === "low" ? finding.severity : "high";
       return { ...finding, severity, problem: typeof finding.problem === "string" ? finding.problem : String(finding.message ?? ""), resolved: finding.resolved === true };
     }) as Finding[];
     // H6: legacy records may miss structural fields — fill them (fail-closed:
     // a record without a usable state is invalid, not passed).
     const seq = typeof record.seq === "number" && Number.isFinite(record.seq) ? record.seq : 0;
+    // QA round 5 (B1): a malformed waiver normalizes to a missing one, and a
+    // waived record without one is invalid, not satisfied.
+    const waiverOk = waiverShaped(record.waiver as GateRun["waiver"]);
     return {
       ...record,
       seq,
       id: typeof record.id === "string" && record.id ? record.id : `G${seq}`,
       taskId: record.taskId === null || typeof record.taskId === "string" ? record.taskId : null,
       taskRevision: typeof record.taskRevision === "number" && Number.isFinite(record.taskRevision) ? record.taskRevision : 0,
-      state: GATE_STATES.includes(record.state as GateState) ? record.state : "invalid",
+      state: record.state === "waived" && !waiverOk ? "invalid" : GATE_STATES.includes(record.state as GateState) ? record.state : "invalid",
+      waiver: waiverOk ? (record.waiver as GateRun["waiver"]) : undefined,
       kind: kindOf(record.gateId),
       digest: typeof record.digest === "string" ? record.digest : "",
       summary: typeof record.summary === "string" ? record.summary : "",

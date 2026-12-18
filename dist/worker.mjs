@@ -439,7 +439,7 @@ function verificationOf(run, task) {
     else if (record.state === "infra-error") rank = 3;
     else if (record.state === "failed" || record.state === "invalid") rank = 2;
     else if (record.state === "passed" && gate.kind === "review") rank = reviewCovers(run, record, task).ok ? 0 : 2;
-    else if (record.state === "waived") rank = record.waiver ? 0 : 2;
+    else if (record.state === "waived") rank = waiverShaped(record.waiver) ? 0 : 2;
     else rank = record.state === "passed" ? 0 : 1;
     worst = Math.max(worst, rank);
   }
@@ -458,7 +458,8 @@ function runLevelGateResults(run) {
   const nullRecords = run.quality.runs.filter((entry) => entry.taskId === null);
   return run.quality.gates.filter((gate) => gate.kind !== "acceptance" && gate.applies === void 0).map((gate) => ({ gate, record: latestRun(nullRecords, gate.id) }));
 }
-var gateResultSatisfied = (record) => record !== void 0 && isTerminal(record) && (record.state === "passed" || record.state === "waived" && record.waiver !== void 0);
+var waiverShaped = (waiver) => typeof waiver === "object" && waiver !== null && waiver.by === "user" && typeof waiver.reason === "string" && waiver.reason.trim().length > 0 && typeof waiver.at === "string" && !Number.isNaN(Date.parse(waiver.at));
+var gateResultSatisfied = (record) => record !== void 0 && isTerminal(record) && (record.state === "passed" || record.state === "waived" && waiverShaped(record.waiver));
 var runLevelSatisfied = (entry) => gateResultSatisfied(entry.record);
 function runAcceptanceResults(run) {
   if (!gatesOn(run)) return [];
@@ -477,11 +478,46 @@ function dispatchableGates(run) {
   const active = new Set(activeGateRuns(run).filter((entry) => entry.taskId !== null).map((entry) => entry.taskId));
   return pendingGates(run).filter((task) => !active.has(task.id));
 }
-var qualityBlocksFinish = (run) => gatesOn(run) && (pendingGates(run).length > 0 || run.quality.status === "needs-human" || // B1: a queued/running gate run means a verdict is still being formed.
+var qualityBlocksFinish = (run) => gatesOn(run) && (pendingGates(run).length > 0 || // B2 (QA round 5): finish follows the DERIVED status — a stored "active"
+// cannot hide a protocol breach the predicates would re-derive as
+// needs-human; a persisted needs-human stays blocking until re-derived clean.
+run.quality.status === "needs-human" || qualityStatus(run) === "needs-human" || // B1: a queued/running gate run means a verdict is still being formed.
 activeGateRuns(run).length > 0 || // B1: unsatisfied required run-level gates block the delivery.
 runLevelGateResults(run).some((entry) => entry.gate.required && !runLevelSatisfied(entry)) || // B1 (QA round 3): a required acceptance blocks until its own latest
 // record and its bound command gate's latest record are both valid.
 runAcceptanceResults(run).some((entry) => entry.gate.required && !(gateResultSatisfied(entry.record) && gateResultSatisfied(entry.bound))));
+function statusFor(run) {
+  const quality = run.quality;
+  const pending = pendingGates(run);
+  for (const task of pending) {
+    const fence = fenceOf(task);
+    const records = quality.runs.filter((entry) => isTerminal(entry) && entry.taskId === task.id && atFence(entry, fence));
+    for (const gate of quality.gates.filter((entry) => entry.required && entry.kind !== "acceptance" && gateApplies(entry, task))) {
+      const record = latestRun(records, gate.id);
+      if (record?.state === "infra-error") return "needs-human";
+      if (gate.kind === "review" && record?.state === "failed") return "needs-human";
+      if (record?.state === "waived" && !waiverShaped(record.waiver)) return "needs-human";
+    }
+  }
+  for (const entry of [...runLevelGateResults(run), ...runAcceptanceResults(run)]) {
+    if (!entry.gate.required) continue;
+    const pair = entry;
+    const records = pair.bound === void 0 ? [pair.record] : [pair.record, pair.bound];
+    if (records.some((record) => record?.state === "infra-error")) return "needs-human";
+    if (records.some((record) => record?.state === "waived" && !waiverShaped(record.waiver))) return "needs-human";
+  }
+  if (pending.length === 0) {
+    if (activeGateRuns(run).length > 0) {
+      return activeGateRuns(run).some((entry) => entry.taskId === null) ? "awaiting-run-gates" : "awaiting-task-gates";
+    }
+    const blocked = runLevelGateResults(run).some((entry) => entry.gate.required && !runLevelSatisfied(entry)) || runAcceptanceResults(run).some((entry) => entry.gate.required && !(gateResultSatisfied(entry.record) && gateResultSatisfied(entry.bound)));
+    if (blocked) return "awaiting-run-gates";
+    return quality.status === "passed" ? "passed" : "active";
+  }
+  if (dispatchableGates(run).length > 0) return quality.status === "passed" ? "passed" : "active";
+  return "awaiting-task-gates";
+}
+var qualityStatus = (run) => gatesOn(run) ? statusFor(run) : "off";
 function traceQuality(before, after) {
   const events = [];
   const prev = before?.quality;
@@ -533,17 +569,19 @@ function normalizeQuality(quality) {
     const record = entry;
     const findings = (Array.isArray(record.findings) ? record.findings : []).map((item) => {
       const finding = item;
-      const severity = finding.severity === "blocker" || finding.severity === "high" || finding.severity === "medium" || finding.severity === "low" ? finding.severity : "low";
+      const severity = finding.severity === "blocker" || finding.severity === "high" || finding.severity === "medium" || finding.severity === "low" ? finding.severity : "high";
       return { ...finding, severity, problem: typeof finding.problem === "string" ? finding.problem : String(finding.message ?? ""), resolved: finding.resolved === true };
     });
     const seq = typeof record.seq === "number" && Number.isFinite(record.seq) ? record.seq : 0;
+    const waiverOk = waiverShaped(record.waiver);
     return {
       ...record,
       seq,
       id: typeof record.id === "string" && record.id ? record.id : `G${seq}`,
       taskId: record.taskId === null || typeof record.taskId === "string" ? record.taskId : null,
       taskRevision: typeof record.taskRevision === "number" && Number.isFinite(record.taskRevision) ? record.taskRevision : 0,
-      state: GATE_STATES.includes(record.state) ? record.state : "invalid",
+      state: record.state === "waived" && !waiverOk ? "invalid" : GATE_STATES.includes(record.state) ? record.state : "invalid",
+      waiver: waiverOk ? record.waiver : void 0,
       kind: kindOf(record.gateId),
       digest: typeof record.digest === "string" ? record.digest : "",
       summary: typeof record.summary === "string" ? record.summary : "",
