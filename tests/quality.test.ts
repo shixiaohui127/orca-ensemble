@@ -631,10 +631,11 @@ describe("auditDelivery judges the whole delivery, fail-closed", () => {
     expect(audit.gaps.some((gap) => gap.includes("Session persists"))).toBe(true);
     const waived = { ...quality, runs: [...quality.runs, record({ id: "G5", seq: 5, gateId: "acceptance:2", taskId: null, state: "waived", by: "user", summary: "pre-existing", waiver: { by: "user", reason: "pre-existing", at: T0 } })] };
     expect(audited({ ...run, quality: waived }).verdict).toBe("pass");
-    // B2: a waiver without its waiver object is not a waiver.
+    // v1.2 (D): a waiver without its waiver object is a protocol breach —
+    // needs-human (the round-3 "fail" ruling was tightened in v1.2).
     const bare = { ...quality, runs: [...quality.runs, record({ id: "G5", seq: 5, gateId: "acceptance:2", taskId: null, state: "waived", by: "user", summary: "trust me" })] };
     const bareAudit = audited({ ...run, quality: bare });
-    expect(bareAudit.verdict).toBe("fail");
+    expect(bareAudit.verdict).toBe("needs-human");
     expect(bareAudit.gaps.join("\n")).toContain("waived without a waiver");
   });
 
@@ -1491,5 +1492,93 @@ describe("round 6 QA: one delivery predicate, junk severity/applies", () => {
     const audit = auditDelivery(run, at(9));
     expect(audit.verdict).toBe("fail");
     expect(audit.gaps.join("\n")).toContain('run-level gate "typecheck" not satisfied');
+  });
+});
+
+describe("v1.2 alignment: invalidReason markers, global invalid scan, replay idempotency", () => {
+  it("live junk severity stores invalidReason=malformed-finding (derived, never self-reported)", () => {
+    const run = clean(gated(allDone()));
+    const bad = applyGateResult(
+      run,
+      result({ state: "passed", summary: "looks fine", findings: [{ id: "F1", severity: "fatal", problem: "junk" }] as unknown as GateResultInput["findings"] }),
+      at(5),
+    );
+    const invalid = bad.run.quality!.runs.find((entry) => entry.state === "invalid");
+    expect(invalid?.invalidReason).toBe("malformed-finding");
+  });
+
+  it("persisted junk severity/junk waiver normalize with the derived invalidReason (B/D)", () => {
+    const junkSeverity = normalizeQuality({
+      version: 1, outOfScope: [], allowedArtifacts: [], gates: [TYPECHECK, TEST],
+      runs: [record({ findings: [{ id: "F1", severity: "fatal", problem: "junk" }] as unknown as GateRun["findings"] })],
+      evidence: [], repairs: [], budget: { max: 3, used: 0 }, status: "active",
+    })!;
+    expect(junkSeverity.runs[0]?.state).toBe("invalid");
+    expect(junkSeverity.runs[0]?.invalidReason).toBe("malformed-finding");
+    const junkWaiver = normalizeQuality({
+      version: 1, outOfScope: [], allowedArtifacts: [], gates: [TYPECHECK, TEST],
+      runs: [record({ state: "waived", waiver: { by: "user", reason: "", at: at(8) } })],
+      evidence: [], repairs: [], budget: { max: 3, used: 0 }, status: "active",
+    })!;
+    expect(junkWaiver.runs[0]?.state).toBe("invalid");
+    expect(junkWaiver.runs[0]?.invalidReason).toBe("malformed-waiver");
+    // Unknown incoming invalidReason is dropped and re-derived from shape.
+    const selfReported = normalizeQuality({
+      version: 1, outOfScope: [], allowedArtifacts: [], gates: [TYPECHECK, TEST],
+      runs: [record({ state: "passed", invalidReason: "malformed-finding" } as Partial<GateRun>)],
+      evidence: [], repairs: [], budget: { max: 3, used: 0 }, status: "active",
+    })!;
+    expect(selfReported.runs[0]?.state).toBe("passed");
+    expect(selfReported.runs[0]?.invalidReason).toBeUndefined();
+  });
+
+  it("an invalid record on an OPTIONAL gate still needs a human (B: required/optional scanned)", () => {
+    const base = clean(gated(allDone()));
+    const optGate: GateSpec = { id: "opt-review", kind: "review", title: "Optional second look", required: false, source: "team" };
+    const run = {
+      ...base,
+      quality: normalizeQuality({
+        ...base.quality!,
+        gates: [...base.quality!.gates, optGate],
+        runs: [...base.quality!.runs, record({ id: "GO1", seq: 9, gateId: "opt-review", findings: [{ id: "F9", severity: "fatal", problem: "junk" }] as unknown as GateRun["findings"] })],
+        status: "active",
+      })!,
+    };
+    expect(qualityStatus(run)).toBe("needs-human");
+    expect(runFinished(run)).toBe(false);
+    expect(auditDelivery(run, at(9)).verdict).toBe("needs-human");
+  });
+
+  it("an invalid record on a SUPERSEDED revision still needs a human (B: latest/superseded scanned)", () => {
+    const base = clean(gated(allDone()));
+    // The persisted path is what normalizeQuality reads back from disk: the
+    // junk-severity record on revision 0 (superseded by G1 at revision 1)
+    // becomes invalid there.
+    const run = {
+      ...base,
+      quality: normalizeQuality({
+        ...base.quality!,
+        runs: [...base.quality!.runs, record({ id: "GOLD", seq: 9, gateId: "typecheck", taskId: "T1", taskRevision: 0, findings: [{ id: "F0", severity: "fatal", problem: "junk" }] as unknown as GateRun["findings"] })],
+        status: "active",
+      })!,
+    };
+    expect(run.quality!.runs.find((entry) => entry.id === "GOLD")?.state).toBe("invalid");
+    expect(qualityStatus(run)).toBe("needs-human");
+    expect(runFinished(run)).toBe(false);
+    expect(auditDelivery(run, at(9)).verdict).not.toBe("pass");
+  });
+
+  it("a replayed malformed result stays idempotent (normalization before the replay compare)", () => {
+    const run = clean(gated(allDone()));
+    const badInput = {
+      gateId: "typecheck", taskId: "T1", taskRevision: 1, state: "passed" as const, by: "plugin" as const,
+      summary: "looks fine", findings: [{ id: "F1", severity: "fatal", problem: "junk" }] as unknown as GateResultInput["findings"],
+    };
+    const first = applyGateResult(run, result(badInput), at(5));
+    const invalids = first.run.quality!.runs.filter((entry) => entry.state === "invalid");
+    expect(invalids).toHaveLength(1);
+    const again = applyGateResult(first.run, result(badInput), at(6));
+    expect(again.run.quality!.runs).toHaveLength(first.run.quality!.runs.length);
+    expect(again.run.quality!.runs.filter((entry) => entry.state === "invalid")).toHaveLength(1);
   });
 });

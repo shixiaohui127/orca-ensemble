@@ -90,6 +90,7 @@ export interface GateRun {
   findings: Finding[];
   waiver?: { by: "user"; reason: string; at: string };
   independence?: ReviewerIndependence;
+  invalidReason?: "malformed-finding" | "malformed-waiver"; // v1.2 (B/D): derived protocol-malformation marker — never self-reported
 }
 
 export interface RepairRecord {
@@ -539,7 +540,10 @@ export function verificationOf(run: Run, task: BoardTask): TaskVerification["sta
     let rank: number;
     if (record === undefined || record.state === "stale") rank = 1;
     else if (record.state === "infra-error") rank = 3;
-    else if (record.state === "failed" || record.state === "invalid") rank = 2;
+    // v1.2 (B): a malformed record is a protocol breach — the verification
+    // waits for a human, it is not merely "failed".
+    else if (record.state === "invalid") rank = 3;
+    else if (record.state === "failed") rank = 2;
     else if (record.state === "passed" && gate.kind === "review") rank = reviewCovers(run, record, task).ok ? 0 : 2;
     // B2: a waived result without a shape-valid waiver object proves nothing.
     else if (record.state === "waived") rank = waiverShaped(record.waiver) ? 0 : 2;
@@ -751,15 +755,28 @@ export function deliveryGaps(run: Run): string[] {
   }
   return gaps;
 }
-export const deliverySatisfied = (run: Run): boolean => deliveryGaps(run).length === 0;
 
-export const qualityBlocksFinish = (run: Run): boolean =>
-  gatesOn(run) &&
-  (run.quality!.status === "needs-human" ||
-    // QA round 6 (PM ruling): finish uses the SAME predicate the audit
-    // verdict derives from — a stored "active" cannot hide a delivery gap,
-    // and a persisted needs-human stays blocking until re-derived clean.
-    !deliverySatisfied(run));
+/**
+ * v1.2 (architect ruling A): the ONE delivery evaluator. finish
+ * (qualityBlocksFinish) and the audit verdict (auditDelivery) both derive
+ * from it, so by construction they cannot disagree. It must not call
+ * deliverySatisfied/qualityBlocksFinish (recursion guard), and its only
+ * inputs are the run's records — `now` never influences a verdict here.
+ */
+function evaluateDelivery(run: Run): { verdict: DeliveryAudit["verdict"]; gaps: string[] } {
+  if (!gatesOn(run)) return { verdict: "fail", gaps: ["quality gates are off"] };
+  const gaps = deliveryGaps(run);
+  // S1-a: the run is never delivered while its stored or derived status is
+  // needs-human — a protocol breach needs a person, not a pass.
+  const needsHuman = run.quality!.status === "needs-human" || qualityStatus(run) === "needs-human";
+  return { verdict: needsHuman ? "needs-human" : gaps.length === 0 ? "pass" : "fail", gaps };
+}
+
+/** v1.2: the single delivery predicate — ungated runs deliver by definition. */
+export const deliverySatisfied = (run: Run): boolean => !gatesOn(run) || evaluateDelivery(run).verdict === "pass";
+
+/** v1.2: finish blocks iff the single delivery predicate says not satisfied. */
+export const qualityBlocksFinish = (run: Run): boolean => !deliverySatisfied(run);
 
 /** Recompute and persist the display verification for one task from its records. */
 function recomputeVerification(run: Run, task: BoardTask, now: string): TaskVerification {
@@ -781,9 +798,29 @@ function recomputeVerification(run: Run, task: BoardTask, now: string): TaskVeri
 // Gate results (H5: ids unique across gates; idempotent replays stay silent)
 // ---------------------------------------------------------------------------
 
-/** QA round 6 (Blocker ②): a finding with an unknown severity makes the whole record untrustworthy — invalid, never passed (live path). */
-const findingsMalformed = (findings: GateResultInput["findings"]): boolean =>
-  (findings ?? []).some((finding) => finding.severity !== "blocker" && finding.severity !== "high" && finding.severity !== "medium" && finding.severity !== "low");
+/**
+ * v1.2 (B): the ONE finding-shape scan shared by live ingress
+ * (applyGateResult) and persisted normalize (normalizeQuality). An unknown
+ * severity fails the record closed.
+ */
+const severityMalformed = (findings: unknown): boolean =>
+  (Array.isArray(findings) ? findings : []).some((item) => {
+    const severity = (item as { severity?: unknown } | undefined)?.severity;
+    return severity !== "blocker" && severity !== "high" && severity !== "medium" && severity !== "low";
+  });
+
+/**
+ * v1.2 (B): live ingress normalization — runs BEFORE the replay comparison so
+ * a replayed malformed result stays idempotent. The persisted path
+ * (normalizeQuality) shares severityMalformed but also invalidates unshaped
+ * waivers; a live waive with an unshaped summary stays "waived" here and
+ * derives needs-human downstream (v1.2 D, round-5 ruling).
+ */
+const normalizedLiveState = (input: GateResultInput): { state: GateState; invalidReason?: GateRun["invalidReason"] } => {
+  if (severityMalformed(input.findings)) return { state: "invalid", invalidReason: "malformed-finding" };
+  if (!GATE_STATES.includes(input.state as GateState)) return { state: "invalid" };
+  return { state: input.state };
+};
 
 function openRecord(quality: RunQuality, input: GateResultInput): GateRun | undefined {
   if (!input.id) return undefined;
@@ -811,12 +848,17 @@ export function applyGateResult(run: Run, input: GateResultInput, now: string): 
   }
 
   const runs = [...quality.runs];
+  // v1.2 (B): normalize the incoming result BEFORE the replay comparison —
+  // a replayed malformed result stays idempotent, and a junk severity can
+  // never pass through as its original state.
+  const norm = normalizedLiveState(input);
   const existing = openRecord(quality, input);
   if (existing) {
     const at = runs.findIndex((entry) => entry.id === existing.id);
     runs[at] = {
       ...existing,
-      state: findingsMalformed(input.findings) ? "invalid" : input.state,
+      state: norm.state,
+      invalidReason: norm.invalidReason,
       by: input.by ?? existing.by,
       finishedAt: now,
       exitCode: input.exitCode,
@@ -847,7 +889,7 @@ export function applyGateResult(run: Run, input: GateResultInput, now: string): 
         entry.taskId === input.taskId &&
       entry.taskRevision === input.taskRevision &&
       entry.digest === digest &&
-      entry.state === (findingsMalformed(input.findings) ? "invalid" : input.state) &&
+      entry.state === norm.state &&
         entry.by === (input.by ?? "plugin") &&
         entry.summary === (input.summary ?? "") &&
         JSON.stringify([...entry.evidence].sort()) === JSON.stringify(evidence) &&
@@ -867,7 +909,8 @@ export function applyGateResult(run: Run, input: GateResultInput, now: string): 
       taskId: input.taskId,
       taskRevision: input.taskRevision,
       digest: input.digest ?? "",
-      state: findingsMalformed(input.findings) ? "invalid" : input.state,
+      state: norm.state,
+      invalidReason: norm.invalidReason,
       by: input.by ?? "plugin",
       startedAt: now,
       finishedAt: now,
@@ -907,10 +950,15 @@ export function applyGateResult(run: Run, input: GateResultInput, now: string): 
 /**
  * Quality status derived from the records: needs-human while any pending task
  * is blocked by an infra-error or a failed review at its fence, or once the
- * repair budget is spent; otherwise active.
+ * repair budget is spent; a malformed record (invalid) anywhere — required or
+ * optional, latest or superseded (v1.2 B) — also needs a human; otherwise
+ * active.
  */
 function statusFor(run: Run): Exclude<QualityStatus, "off"> {
   const quality = run.quality!;
+  // v1.2 (B): any invalid record — required or optional, latest or superseded —
+  // is a protocol breach on this run and always needs a human.
+  if (quality.runs.some((entry) => entry.state === "invalid")) return "needs-human";
   const pending = pendingGates(run);
   for (const task of pending) {
     const fence = fenceOf(task);
@@ -1079,8 +1127,6 @@ export function auditDelivery(run: Run, now: string): DeliveryAudit {
   const enabled = quality !== undefined && gatesOn(run);
   const violations: string[] = [];
   const warnings: string[] = [];
-  let needsHuman = false;
-  if (quality?.status === "needs-human") needsHuman = true; // S1-a: the audit never passes a needs-human run
   if (!enabled) violations.push("quality gates are off");
 
   const inScope = run.tasks.filter((task) => task.state !== "dropped").flatMap((task) => task.files);
@@ -1097,7 +1143,6 @@ export function auditDelivery(run: Run, now: string): DeliveryAudit {
     else if (task.state === "done" && enabled && verification !== "passed" && verification !== "waived") {
       gaps.push(`done but not gate-verified (${verification})`);
     }
-    if (verification === "needs-human") needsHuman = true;
     return { id: task.id, state: task.state, verification, covered: true, gaps };
   });
   // Surface every per-task gap in the audit's top-level list (M5: gaps must be
@@ -1200,7 +1245,6 @@ export function auditDelivery(run: Run, now: string): DeliveryAudit {
     coverage.push({ criterion: gate.title, gateId: gate.id, state });
     if (state === "missing") violations.push(`acceptance "${gate.title}" (${gate.id}) has no valid result`);
     else if (record!.state === "infra-error") {
-      needsHuman = true;
       violations.push(`acceptance "${gate.title}" (${gate.id}) hit an infra error`);
     } else if (record!.state === "failed" || record!.state === "invalid") violations.push(`acceptance "${gate.title}" (${gate.id}) ${record!.state}`);
     else if (record!.state === "waived" && !waiverShaped(record!.waiver)) violations.push(`acceptance "${gate.title}" (${gate.id}) was waived without a waiver`);
@@ -1270,10 +1314,12 @@ export function auditDelivery(run: Run, now: string): DeliveryAudit {
     }
   }
 
-  // QA round 6 (PM ruling): the verdict derives from the SAME predicate as
-  // finish — audit pass ⇔ deliverySatisfied, by construction not forked.
-  for (const gap of deliveryGaps(run)) if (!violations.includes(gap)) violations.push(gap);
-  const verdict: DeliveryAudit["verdict"] = !enabled ? "fail" : needsHuman ? "needs-human" : deliverySatisfied(run) ? "pass" : "fail";
+  // v1.2 (architect ruling A): the verdict derives from the ONE evaluator;
+  // the section pushes above only enrich the display (deduped union) and can
+  // never flip the verdict — audit pass ⇔ deliverySatisfied, by construction.
+  const evaluate = evaluateDelivery(run);
+  for (const gap of evaluate.gaps) if (!violations.includes(gap)) violations.push(gap);
+  const verdict: DeliveryAudit["verdict"] = !enabled ? "fail" : evaluate.verdict;
   return {
     at: now,
     by: "plugin",
@@ -1404,12 +1450,21 @@ export function normalizeQuality(quality: unknown): RunQuality {
         resolved: finding.resolved === true,
       } as Finding;
     });
-    const malformedSeverity = findings.some((item) => item.severity !== "blocker" && item.severity !== "high" && item.severity !== "medium" && item.severity !== "low");
+    // v1.2 (B/D): the persisted path shares severityMalformed with live
+    // ingress; a malformed waiver/severity fails the record closed with a
+    // DERIVED invalidReason (unknown incoming reasons are dropped and
+    // re-derived from record shape — never self-reported).
+    const malformedWaiver = record.state === "waived" && !waiverShaped(record.waiver as GateRun["waiver"]);
+    const malformedFinding = !malformedWaiver && severityMalformed(record.findings);
+    const unknownState = !GATE_STATES.includes(record.state as GateState);
+    const invalidReason: GateRun["invalidReason"] = malformedWaiver
+      ? "malformed-waiver"
+      : malformedFinding
+        ? "malformed-finding"
+        : undefined;
     // H6: legacy records may miss structural fields — fill them (fail-closed:
     // a record without a usable state is invalid, not passed).
     const seq = typeof record.seq === "number" && Number.isFinite(record.seq) ? record.seq : 0;
-    // QA round 5 (B1): a malformed waiver normalizes to a missing one, and a
-    // waived record without one is invalid, not satisfied.
     const waiverOk = waiverShaped(record.waiver as GateRun["waiver"]);
     return {
       ...record,
@@ -1417,7 +1472,8 @@ export function normalizeQuality(quality: unknown): RunQuality {
       id: typeof record.id === "string" && record.id ? record.id : `G${seq}`,
       taskId: record.taskId === null || typeof record.taskId === "string" ? record.taskId : null,
       taskRevision: typeof record.taskRevision === "number" && Number.isFinite(record.taskRevision) ? record.taskRevision : 0,
-      state: record.state === "waived" && !waiverOk ? "invalid" : !GATE_STATES.includes(record.state as GateState) || malformedSeverity ? "invalid" : record.state,
+      state: malformedWaiver || malformedFinding || unknownState ? "invalid" : (record.state as GateState),
+      invalidReason,
       waiver: waiverOk ? (record.waiver as GateRun["waiver"]) : undefined,
       kind: kindOf(record.gateId),
       digest: typeof record.digest === "string" ? record.digest : "",

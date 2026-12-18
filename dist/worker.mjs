@@ -457,7 +457,8 @@ function verificationOf(run, task) {
     let rank;
     if (record === void 0 || record.state === "stale") rank = 1;
     else if (record.state === "infra-error") rank = 3;
-    else if (record.state === "failed" || record.state === "invalid") rank = 2;
+    else if (record.state === "invalid") rank = 3;
+    else if (record.state === "failed") rank = 2;
     else if (record.state === "passed" && gate.kind === "review") rank = reviewCovers(run, record, task).ok ? 0 : 2;
     else if (record.state === "waived") rank = waiverShaped(record.waiver) ? 0 : 2;
     else rank = record.state === "passed" ? 0 : 1;
@@ -493,6 +494,18 @@ var implementersOf = (run, taskId) => {
 };
 var gateResultSatisfied = (record) => record !== void 0 && isTerminal(record) && (record.state === "passed" || record.state === "waived" && waiverShaped(record.waiver));
 var runLevelSatisfied = (entry) => gateResultSatisfied(entry.record);
+function runAcceptanceResults(run) {
+  if (!gatesOn(run)) return [];
+  return run.quality.gates.filter((gate) => gate.kind === "acceptance").map((gate) => {
+    const boundSpec = gate.commandGateId ? run.quality.gates.find((entry) => entry.id === gate.commandGateId && entry.kind === "command") : void 0;
+    return {
+      gate,
+      record: latestRun(run.quality.runs, gate.id),
+      boundSpec,
+      bound: boundSpec ? latestRun(run.quality.runs, boundSpec.id) : void 0
+    };
+  });
+}
 function dispatchableGates(run) {
   if (!gatesOn(run)) return [];
   const active = new Set(activeGateRuns(run).filter((entry) => entry.taskId !== null).map((entry) => entry.taskId));
@@ -600,11 +613,51 @@ function deliveryGaps(run) {
   }
   return gaps;
 }
-var deliverySatisfied = (run) => deliveryGaps(run).length === 0;
-var qualityBlocksFinish = (run) => gatesOn(run) && (run.quality.status === "needs-human" || // QA round 6 (PM ruling): finish uses the SAME predicate the audit
-// verdict derives from — a stored "active" cannot hide a delivery gap,
-// and a persisted needs-human stays blocking until re-derived clean.
-!deliverySatisfied(run));
+function evaluateDelivery(run) {
+  if (!gatesOn(run)) return { verdict: "fail", gaps: ["quality gates are off"] };
+  const gaps = deliveryGaps(run);
+  const needsHuman = run.quality.status === "needs-human" || qualityStatus(run) === "needs-human";
+  return { verdict: needsHuman ? "needs-human" : gaps.length === 0 ? "pass" : "fail", gaps };
+}
+var deliverySatisfied = (run) => !gatesOn(run) || evaluateDelivery(run).verdict === "pass";
+var qualityBlocksFinish = (run) => !deliverySatisfied(run);
+var severityMalformed = (findings) => (Array.isArray(findings) ? findings : []).some((item) => {
+  const severity = item?.severity;
+  return severity !== "blocker" && severity !== "high" && severity !== "medium" && severity !== "low";
+});
+function statusFor(run) {
+  const quality = run.quality;
+  if (quality.runs.some((entry) => entry.state === "invalid")) return "needs-human";
+  const pending = pendingGates(run);
+  for (const task of pending) {
+    const fence = fenceOf(task);
+    const records = quality.runs.filter((entry) => isTerminal(entry) && entry.taskId === task.id && atFence(entry, fence));
+    for (const gate of quality.gates.filter((entry) => entry.required && entry.kind !== "acceptance" && gateApplies(entry, task))) {
+      const record = latestRun(records, gate.id);
+      if (record?.state === "infra-error") return "needs-human";
+      if (gate.kind === "review" && (record?.state === "failed" || record?.state === "invalid")) return "needs-human";
+      if (record?.state === "waived" && !waiverShaped(record.waiver)) return "needs-human";
+    }
+  }
+  for (const entry of [...runLevelGateResults(run), ...runAcceptanceResults(run)]) {
+    if (!entry.gate.required) continue;
+    const pair = entry;
+    const records = pair.bound === void 0 ? [pair.record] : [pair.record, pair.bound];
+    if (records.some((record) => record?.state === "infra-error")) return "needs-human";
+    if (records.some((record) => record?.state === "waived" && !waiverShaped(record.waiver))) return "needs-human";
+  }
+  if (pending.length === 0) {
+    if (activeGateRuns(run).length > 0) {
+      return activeGateRuns(run).some((entry) => entry.taskId === null) ? "awaiting-run-gates" : "awaiting-task-gates";
+    }
+    const blocked = runLevelGateResults(run).some((entry) => entry.gate.required && !runLevelSatisfied(entry)) || runAcceptanceResults(run).some((entry) => entry.gate.required && !(gateResultSatisfied(entry.record) && gateResultSatisfied(entry.bound)));
+    if (blocked) return "awaiting-run-gates";
+    return quality.status === "passed" ? "passed" : "active";
+  }
+  if (dispatchableGates(run).length > 0) return quality.status === "passed" ? "passed" : "active";
+  return "awaiting-task-gates";
+}
+var qualityStatus = (run) => gatesOn(run) ? statusFor(run) : "off";
 var countFindings = (records) => {
   const counts = { blocker: 0, high: 0, medium: 0, low: 0 };
   for (const record of records) {
@@ -695,7 +748,10 @@ function normalizeQuality(quality) {
         resolved: finding.resolved === true
       };
     });
-    const malformedSeverity = findings.some((item) => item.severity !== "blocker" && item.severity !== "high" && item.severity !== "medium" && item.severity !== "low");
+    const malformedWaiver = record.state === "waived" && !waiverShaped(record.waiver);
+    const malformedFinding = !malformedWaiver && severityMalformed(record.findings);
+    const unknownState = !GATE_STATES.includes(record.state);
+    const invalidReason = malformedWaiver ? "malformed-waiver" : malformedFinding ? "malformed-finding" : void 0;
     const seq = typeof record.seq === "number" && Number.isFinite(record.seq) ? record.seq : 0;
     const waiverOk = waiverShaped(record.waiver);
     return {
@@ -704,7 +760,8 @@ function normalizeQuality(quality) {
       id: typeof record.id === "string" && record.id ? record.id : `G${seq}`,
       taskId: record.taskId === null || typeof record.taskId === "string" ? record.taskId : null,
       taskRevision: typeof record.taskRevision === "number" && Number.isFinite(record.taskRevision) ? record.taskRevision : 0,
-      state: record.state === "waived" && !waiverOk ? "invalid" : !GATE_STATES.includes(record.state) || malformedSeverity ? "invalid" : record.state,
+      state: malformedWaiver || malformedFinding || unknownState ? "invalid" : record.state,
+      invalidReason,
       waiver: waiverOk ? record.waiver : void 0,
       kind: kindOf(record.gateId),
       digest: typeof record.digest === "string" ? record.digest : "",
