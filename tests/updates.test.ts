@@ -102,8 +102,8 @@ describe.skipIf(process.platform === "win32")("serving an earlier version's sock
       socket.on("error", reject);
       socket.write("ping\n");
     });
-  // listenWhenFree probes a live socket by connecting and destroying at once without reading the reply; on Linux the
-  // peer then reads ECONNRESET instead of EOF, which real workers tolerate, so the toy servers ignore it too.
+  // listenWhenFree probes a live socket by connecting, half-closing its write side, and waiting up to a second for the
+  // peer's EOF before dropping the probe — the peer sees a clean half-close instead of a reset, so its reply arrives as EOF.
   const answering = (text: string) =>
     createServer((socket) => {
       // Only the probe's reset is expected noise here; any other socket failure should fail the test loudly.
@@ -120,6 +120,7 @@ describe.skipIf(process.platform === "win32")("serving an earlier version's sock
     await new Promise<void>((resolve) => old.listen(path, () => resolve()));
     const ours = answering("new");
     const logs: string[] = [];
+    const started = Date.now();
     listenWhenFree(ours, path, (message) => logs.push(message), 60, 50);
     try {
       await new Promise((resolve) => setTimeout(resolve, 200));
@@ -128,6 +129,8 @@ describe.skipIf(process.platform === "win32")("serving an earlier version's sock
       old.close();
       await listening(ours);
       expect(await ask(path)).toBe("new");
+      // The answered probe is dropped at once, so the takeover must not wait out the silent-peer grace period (M5).
+      expect(Date.now() - started).toBeLessThan(1000);
       expect(logs).toEqual([]);
     } finally {
       old.close();
@@ -162,5 +165,32 @@ describe.skipIf(process.platform === "win32")("serving an earlier version's sock
     expect(other.listening).toBe(false);
     expect(readFileSync(file, "utf8")).toBe("");
     expect(logs[0]).toContain("is not a socket");
+  });
+
+  it("gives a silent peer's probe a grace period, drops it, and still waits for the socket (M5)", async () => {
+    const path = join(base, "silent.sock");
+    const silent = createServer((socket) => {
+      socket.on("error", (error: NodeJS.ErrnoException) => {
+        if (error.code !== "ECONNRESET") throw error;
+      });
+      socket.resume(); // never answers, never closes
+    });
+    await new Promise<void>((resolve) => silent.listen(path, () => resolve()));
+    const ours = answering("new");
+    const logs: string[] = [];
+    listenWhenFree(ours, path, (message) => logs.push(message), 60, 50);
+    try {
+      // The probe half-closes, waits out the grace period for an EOF that never comes, then gives up
+      // without killing the peer — and without mistaking the silent peer for a stale socket file.
+      await new Promise((resolve) => setTimeout(resolve, 1200));
+      expect(ours.listening).toBe(false);
+      silent.close();
+      await listening(ours);
+      expect(await ask(path)).toBe("new");
+      expect(logs).toEqual([]);
+    } finally {
+      silent.close();
+      ours.close();
+    }
   });
 });

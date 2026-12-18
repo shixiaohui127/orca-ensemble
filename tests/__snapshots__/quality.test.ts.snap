@@ -2,8 +2,47 @@
 
 exports[`traceQuality and the flow events > logs the quality events into the run's flow, in order, and snapshots them 1`] = `
 [
-  "gates:fail:in:plugin>T1:T1",
-  "gates:repair:out:plugin>m1:T1",
-  "gates:verify:in:plugin>T1:T1",
+  {
+    "action": "fail",
+    "at": "2026-11-14T10:00:01.000Z",
+    "component": "gates",
+    "count": 1,
+    "direction": "in",
+    "from": "plugin",
+    "note": "typecheck: 2 errors",
+    "seq": 1,
+    "subject": "T1",
+    "to": [
+      "T1",
+    ],
+  },
+  {
+    "action": "repair",
+    "at": "2026-11-14T10:00:02.000Z",
+    "component": "gates",
+    "count": 1,
+    "direction": "out",
+    "from": "plugin",
+    "note": "repair #1",
+    "seq": 2,
+    "subject": "T1",
+    "to": [
+      "m1",
+    ],
+  },
+  {
+    "action": "verify",
+    "at": "2026-11-14T10:00:03.000Z",
+    "component": "gates",
+    "count": 1,
+    "direction": "in",
+    "from": "plugin",
+    "note": "typecheck: clean",
+    "seq": 3,
+    "subject": "T1",
+    "to": [
+      "T1",
+    ],
+  },
 ]
 `;

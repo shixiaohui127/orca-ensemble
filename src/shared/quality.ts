@@ -26,19 +26,12 @@ export type GateSpec = {
   source: GateSource;
 } & (
   | { kind: "command"; command: string; commandGateId?: never }
-  | { kind: "review"; commandGateId?: never }
+  | { kind: "review"; command?: never; commandGateId?: never }
   | { kind: "acceptance"; commandGateId: string; command?: never }
 );
 
-export type GateState =
-  | "queued"
-  | "running"
-  | "passed"
-  | "failed"
-  | "invalid"
-  | "infra-error"
-  | "waived"
-  | "stale";
+export const GATE_STATES = ["queued", "running", "passed", "failed", "invalid", "infra-error", "waived", "stale"] as const;
+export type GateState = (typeof GATE_STATES)[number];
 
 export type FindingSeverity = "blocker" | "high" | "medium" | "low";
 
@@ -132,7 +125,7 @@ export interface RepairBudget {
 }
 
 export interface RunQuality {
-  version: number;
+  version: 1;
   outOfScope: string[];
   allowedArtifacts: string[];
   gates: GateSpec[];
@@ -187,7 +180,8 @@ export interface GateResultInput {
   exitCode?: number;
   durationMs?: number;
   summary?: string;
-  evidence?: Evidence[];
+  /** Evidence ids, referencing entries the plugin already captured (§3.2). */
+  evidence?: string[];
   findings?: Finding[];
   independence?: ReviewerIndependence;
   seq?: number;
@@ -244,9 +238,9 @@ export const matchPath = (pattern: string, path: string): boolean => {
 
 const matchAny = (patterns: string[], path: string): boolean => patterns.some((pattern) => matchPath(pattern, path));
 
-/** §3.3: true when every required file is matched by some reported changed path (superset). */
+/** §3.3: true when every required file is matched by some reported changed path. Deliberately one-directional (B5): the changed paths must be a superset of the requirement — a changed path covers a required file when it is the same path, or a folder that contains it. A required folder is NOT covered by a single file inside it. */
 export function covers(changedPaths: string[], required: string[]): boolean {
-  return required.every((file) => changedPaths.some((path) => matchPath(file, path) || matchPath(path, file)));
+  return required.every((file) => changedPaths.some((path) => matchPath(path, file)));
 }
 
 const pathsOverlap = (a: string[], b: string[]): boolean =>
@@ -315,9 +309,11 @@ export function classifyPath(path: string, scope: QualityScope): PathClass {
 const clip = (text: string, max = 120): string => (text.length > max ? `${text.slice(0, max - 1)}…` : text);
 
 /**
- * Builds the effective gate set: team gates first, then one acceptance gate
- * per brief acceptance line (bound to the first command gate — dropped when
- * the run has none), then lead-proposed additions. First spec for an id wins.
+ * Builds the effective gate set: team gates first, then lead-proposed
+ * additions, then one acceptance gate per brief acceptance line (bound to the
+ * first command gate). First spec for an id wins. B4: acceptance gates are
+ * never silently dropped or re-bound — an acceptance whose binding does not
+ * resolve to a command gate of this run throws.
  */
 export function resolveGates(
   team: TeamQualityConfig | undefined,
@@ -325,11 +321,21 @@ export function resolveGates(
   proposed: GateSpec[] = [],
 ): GateSpec[] {
   const gates: GateSpec[] = [];
+  // B4: bindings are validated against every command gate the sources declare,
+  // so an acceptance may be listed before its anchor — but a binding to
+  // anything that is not a command gate of this run fails loudly.
+  const knownCommands = new Set(
+    [...(team?.gates ?? []), ...proposed]
+      .filter((gate) => gate?.kind === "command" && gate.command)
+      .map((gate) => gate.id),
+  );
   const add = (input: GateSpec): void => {
     if (!input?.id || !input.kind) return;
     if (gates.some((gate) => gate.id === input.id)) return;
     if (input.kind === "command" && !input.command) return;
-    if (input.kind === "acceptance" && !gates.some((gate) => gate.id === input.commandGateId && gate.kind === "command")) return;
+    if (input.kind === "acceptance" && !knownCommands.has(input.commandGateId ?? "")) {
+      throw new Error(`resolveGates: acceptance gate "${input.id}" is bound to "${input.commandGateId ?? ""}", which is not a command gate of this run`);
+    }
     gates.push({
       ...input,
       title: input.title?.trim() ? clip(input.title) : clip(input.id),
@@ -338,7 +344,8 @@ export function resolveGates(
     });
   };
   for (const gate of team?.gates ?? []) add(gate);
-  const commands = () => gates.filter((gate) => gate.kind === "command");
+  // The brief's acceptance lines keep their place between the team's gates and
+  // the lead's additions (unchanged from S1), bound to the first command gate.
   const lineGates = (brief?.acceptance ?? []).map((line, index) => ({
     id: `acceptance:${index + 1}`,
     kind: "acceptance" as const,
@@ -347,19 +354,16 @@ export function resolveGates(
     required: true,
     source: "brief" as const,
   }));
+  // The anchor may come from any source (team or lead), in declared order.
+  const firstCommand = [...(team?.gates ?? []), ...proposed].find((gate) => gate?.kind === "command" && gate.command);
+  if (lineGates.length > 0 && !firstCommand) {
+    throw new Error(`resolveGates: brief declares ${lineGates.length} acceptance criterion/criteria but the run has no command gate to verify them`);
+  }
   for (const gate of lineGates) {
-    const bound = commands()[0];
-    if (!bound) break;
-    add({ ...gate, commandGateId: bound.id });
+    add({ ...gate, commandGateId: firstCommand!.id });
   }
   for (const gate of proposed) {
-    if (gate.kind === "acceptance") {
-      const bound = commands()[0];
-      if (!bound) continue;
-      add({ ...gate, commandGateId: bound.id, source: gate.source ?? "lead" } as GateSpec);
-    } else {
-      add(gate);
-    }
+    add(gate);
   }
   return gates;
 }
@@ -370,7 +374,9 @@ export const gatesOn = (run: Run): boolean => run.quality !== undefined && run.q
 
 export function gateApplies(gate: GateSpec, task: BoardTask): boolean {
   const applies = gate.applies;
-  if (!applies) return true;
+  // B1: a gate with no applies is a run-level gate — it applies to the
+  // delivery as a whole (its records carry taskId null) and never to a task.
+  if (!applies) return false;
   const fileHit = !applies.files?.length || pathsOverlap(applies.files, task.files);
   const roleHit = !applies.roles?.length || (task.role !== null && applies.roles.includes(task.role));
   return fileHit && roleHit;
@@ -380,12 +386,9 @@ export function gateApplies(gate: GateSpec, task: BoardTask): boolean {
 // Records: ordering, fencing, recomputation (B3, B1, H5)
 // ---------------------------------------------------------------------------
 
-/**
- * B3: gate seq numbers are the authoritative order inside the fence — wall
- * timestamps are only the tie-breaker, never the primary sort.
- */
+/** Arrival order: seq is the only ordering key (§8). Records sharing a seq (legacy data only) keep insertion order — no time-based tiebreak (L3). */
 export const byArrival = (a: GateRun, b: GateRun): number =>
-  a.seq - b.seq || (a.finishedAt ?? a.startedAt).localeCompare(b.finishedAt ?? b.startedAt);
+  a.seq - b.seq;
 
 const bySeq = (a: GateRun, b: GateRun): number => a.seq - b.seq;
 const isTerminal = (record: GateRun): boolean => !["queued", "running"].includes(record.state);
@@ -405,17 +408,19 @@ const fenceOf = (task: BoardTask): { revision: number; digest?: string; gateRuns
   gateRuns: task.verification?.gateRuns ?? [],
 });
 
+/** B2: does a record belong to the task's fence? A fence that pins a digest rejects records whose digest is empty, omitted, or different — an empty digest is not a wildcard. */
+function atFence(entry: { taskRevision: number; digest: string }, fence: { revision: number; digest?: string }): boolean {
+  if (entry.taskRevision !== fence.revision) return false;
+  if (fence.digest !== undefined && fence.digest !== "") return entry.digest === fence.digest;
+  return true;
+}
+
 /** Records that do not belong to the task's current fence, by revision/digest — never by time. */
 export function staleRuns(run: Run, taskId: string): GateRun[] {
   const task = run.tasks.find((entry) => entry.id === taskId);
   if (!task || !run.quality) return [];
   const fence = fenceOf(task);
-  return run.quality.runs.filter(
-    (entry) =>
-      entry.taskId === taskId &&
-      (entry.taskRevision < fence.revision ||
-        (fence.digest !== undefined && fence.digest !== "" && entry.digest !== "" && entry.digest !== fence.digest)),
-  );
+  return run.quality.runs.filter((entry) => entry.taskId === taskId && !atFence(entry, fence));
 }
 
 /** Evidence entries attached to a gate record, parsed from their captured JSON. */
@@ -437,20 +442,26 @@ function evidenceEntries(run: Run, record: GateRun): { paths: string[] | null } 
 }
 
 /**
- * H1/S1-e: what a review of this task must have covered — the task files plus
- * every changed-path capture recorded for the task across revisions (union).
+ * H1/S1-e/M2: what a review of this task must have covered — the task files
+ * plus every changed-path capture in the run (union across revisions). A
+ * capture recorded only by a review of the task itself is excluded: it could
+ * otherwise count as coverage of itself, making the superset check vacuous.
  */
 function reviewRequirement(run: Run, task: BoardTask): string[] {
   const quality = run.quality;
   if (!quality) return [...task.files];
   const required = new Set(task.files);
-  // Only non-review records may grow the requirement: a review's own capture must
-  // never count as coverage of itself (that would make the superset check vacuous).
-  const fromRuns = new Set(
-    quality.runs.filter((entry) => entry.taskId === task.id && entry.kind !== "review").flatMap((entry) => entry.evidence),
+  const fromReviews = new Set(
+    quality.runs.filter((entry) => entry.kind === "review" && entry.taskId === task.id).flatMap((entry) => entry.evidence),
+  );
+  const fromOthers = new Set(
+    quality.runs.filter((entry) => !(entry.kind === "review" && entry.taskId === task.id)).flatMap((entry) => entry.evidence),
   );
   for (const entry of quality.evidence) {
-    if (!fromRuns.has(entry.id) || entry.kind !== "changed-paths") continue;
+    if (entry.kind !== "changed-paths") continue;
+    // A review's own capture grows the requirement only if some non-review
+    // record (e.g. a command gate) also captured it — otherwise excluded.
+    if (fromReviews.has(entry.id) && !fromOthers.has(entry.id)) continue;
     try {
       const parsed: unknown = JSON.parse(entry.content ?? "");
       if (Array.isArray(parsed)) for (const item of parsed) if (typeof item === "string") required.add(item);
@@ -485,13 +496,10 @@ export function verificationOf(run: Run, task: BoardTask): TaskVerification["sta
   // Referenced records that no longer exist make the verification uncheckable.
   if (v && v.gateRuns.length > 0 && v.gateRuns.some((id) => !quality.runs.some((record) => record.id === id))) return "stale";
   const fence = fenceOf(task);
-  const records = quality.runs.filter(
-    (entry) =>
-      isTerminal(entry) &&
-      entry.taskId === task.id &&
-      entry.taskRevision === fence.revision &&
-      (fence.digest === undefined || fence.digest === "" || entry.digest === "" || entry.digest === fence.digest),
-  );
+  // B1: any non-terminal record at this fence means the verdict is being
+  // re-formed (e.g. a gate re-run after a pass) — never report passed.
+  if (quality.runs.some((entry) => entry.taskId === task.id && !isTerminal(entry) && atFence(entry, fence))) return "pending";
+  const records = quality.runs.filter((entry) => isTerminal(entry) && entry.taskId === task.id && atFence(entry, fence));
   const applicable = quality.gates.filter((gate) => gate.kind !== "acceptance" && gateApplies(gate, task));
   const required = applicable.filter((gate) => gate.required);
   if (required.length === 0) return v?.state === "waived" ? "waived" : "passed";
@@ -503,7 +511,9 @@ export function verificationOf(run: Run, task: BoardTask): TaskVerification["sta
     else if (record.state === "infra-error") rank = 3;
     else if (record.state === "failed" || record.state === "invalid") rank = 2;
     else if (record.state === "passed" && gate.kind === "review") rank = reviewCovers(run, record, task).ok ? 0 : 2;
-    else rank = record.state === "passed" || record.state === "waived" ? 0 : 1;
+    // B2: a waived result without its waiver object proves nothing.
+    else if (record.state === "waived") rank = record.waiver ? 0 : 2;
+    else rank = record.state === "passed" ? 0 : 1;
     worst = Math.max(worst, rank);
   }
   return (["passed", "pending", "failed", "needs-human"] as const)[worst];
@@ -518,17 +528,49 @@ export function pendingGates(run: Run): BoardTask[] {
   });
 }
 
+/**
+ * B1: run-level gates (no applies; records carry taskId null), with each
+ * gate's latest record. They are judged here — at run level — and never
+ * through a task's verification.
+ */
+export function runLevelGateResults(run: Run): { gate: GateSpec; record: GateRun | undefined }[] {
+  if (!gatesOn(run)) return [];
+  const nullRecords = run.quality!.runs.filter((entry) => entry.taskId === null);
+  return run.quality!.gates
+    .filter((gate) => gate.kind !== "acceptance" && gate.applies === undefined)
+    .map((gate) => ({ gate, record: latestRun(nullRecords, gate.id) }));
+}
+
+const runLevelSatisfied = (entry: { gate: GateSpec; record: GateRun | undefined }): boolean =>
+  entry.record !== undefined &&
+  isTerminal(entry.record) &&
+  (entry.record.state === "passed" || (entry.record.state === "waived" && entry.record.waiver !== undefined));
+
+/**
+ * Tasks whose gates may be dispatched now: pending, and with none of their
+ * own gate runs still queued or running (M3: partial-active scheduling).
+ */
+export function dispatchableGates(run: Run): BoardTask[] {
+  if (!gatesOn(run)) return [];
+  const active = new Set(activeGateRuns(run).filter((entry) => entry.taskId !== null).map((entry) => entry.taskId as string));
+  return pendingGates(run).filter((task) => !active.has(task.id));
+}
+
 export const qualityBlocksFinish = (run: Run): boolean =>
-  gatesOn(run) && (pendingGates(run).length > 0 || run.quality!.status === "needs-human");
+  gatesOn(run) &&
+  (pendingGates(run).length > 0 ||
+    run.quality!.status === "needs-human" ||
+    // B1: a queued/running gate run means a verdict is still being formed.
+    activeGateRuns(run).length > 0 ||
+    // B1: unsatisfied required run-level gates block the delivery.
+    runLevelGateResults(run).some((entry) => entry.gate.required && !runLevelSatisfied(entry)));
 
 /** Recompute and persist the display verification for one task from its records. */
 function recomputeVerification(run: Run, task: BoardTask, now: string): TaskVerification {
   const v = task.verification;
   const fence = fenceOf(task);
   const quality = run.quality!;
-  const records = quality.runs.filter(
-    (entry) => isTerminal(entry) && entry.taskId === task.id && entry.taskRevision === fence.revision,
-  );
+  const records = quality.runs.filter((entry) => isTerminal(entry) && entry.taskId === task.id && atFence(entry, fence));
   const state = verificationOf(run, task);
   return {
     state,
@@ -562,13 +604,9 @@ export function applyGateResult(run: Run, input: GateResultInput, now: string): 
   if (input.taskId !== null && !task) return { run, rejected: "unknown" };
   const fence = fenceOf(task ?? ({ verification: undefined } as BoardTask));
   if (input.taskRevision < fence.revision) return { run, rejected: "stale" };
-  if (
-    fence.digest !== undefined &&
-    fence.digest !== "" &&
-    input.digest !== undefined &&
-    input.digest !== "" &&
-    input.digest !== fence.digest
-  ) {
+  // B2: a fence that pins a digest rejects results that do not prove the same
+  // digest — an empty or omitted digest is not a wildcard.
+  if (fence.digest !== undefined && fence.digest !== "" && input.digest !== fence.digest) {
     return { run, rejected: "stale" };
   }
 
@@ -585,7 +623,7 @@ export function applyGateResult(run: Run, input: GateResultInput, now: string): 
       durationMs: input.durationMs,
       digest: input.digest ?? existing.digest,
       summary: input.summary ?? existing.summary,
-      evidence: [...new Set([...existing.evidence, ...(input.evidence ?? []).map((entry) => entry.id)])],
+      evidence: [...new Set([...existing.evidence, ...(input.evidence ?? [])])],
       findings: input.findings ?? existing.findings,
       independence: input.independence ?? existing.independence,
       waiver:
@@ -597,16 +635,24 @@ export function applyGateResult(run: Run, input: GateResultInput, now: string): 
     // An explicit id names an opened record; with none open the result is rejected.
     return { run, rejected: "not-running" };
   } else {
-    // Idempotent replay of an already-recorded result: silent no-op.
-    const replay =
-      input.seq !== undefined &&
-      runs.some(
-        (entry) =>
-          entry.seq === input.seq &&
-          entry.gateId === input.gateId &&
-          entry.taskId === input.taskId &&
-          entry.taskRevision === input.taskRevision,
-      );
+    // H5: an exact replay of an already-recorded result is a silent no-op —
+    // same gate, task, revision, digest, outcome, author and payload, whichever
+    // seq it replays.
+    const digest = input.digest ?? "";
+    const evidence = [...(input.evidence ?? [])].sort();
+    const findings = JSON.stringify(input.findings ?? []);
+    const replay = runs.some(
+      (entry) =>
+        entry.gateId === input.gateId &&
+        entry.taskId === input.taskId &&
+        entry.taskRevision === input.taskRevision &&
+        entry.digest === digest &&
+        entry.state === input.state &&
+        entry.by === (input.by ?? "plugin") &&
+        entry.summary === (input.summary ?? "") &&
+        JSON.stringify([...entry.evidence].sort()) === JSON.stringify(evidence) &&
+        JSON.stringify(entry.findings) === findings,
+    );
     if (replay) return { run };
     let seq = input.seq ?? maxSeq(runs) + 1;
     if (runs.some((entry) => entry.seq === seq)) seq = maxSeq(runs) + 1; // H5: seq never collides
@@ -628,7 +674,7 @@ export function applyGateResult(run: Run, input: GateResultInput, now: string): 
       exitCode: input.exitCode,
       durationMs: input.durationMs,
       summary: input.summary ?? "",
-      evidence: (input.evidence ?? []).map((entry) => entry.id),
+      evidence: input.evidence ?? [],
       findings: input.findings ?? [],
       independence: input.independence,
       waiver:
@@ -669,20 +715,17 @@ function statusFor(run: Run): Exclude<QualityStatus, "off"> {
   if (pending.length === 0) return quality.status === "passed" ? "passed" : "active";
   for (const task of pending) {
     const fence = fenceOf(task);
-    const records = quality.runs.filter(
-      (entry) =>
-        isTerminal(entry) &&
-        entry.taskId === task.id &&
-        entry.taskRevision === fence.revision &&
-        (fence.digest === undefined || fence.digest === "" || entry.digest === "" || entry.digest === fence.digest),
-    );
+    const records = quality.runs.filter((entry) => isTerminal(entry) && entry.taskId === task.id && atFence(entry, fence));
     for (const gate of quality.gates.filter((entry) => entry.required && entry.kind !== "acceptance" && gateApplies(entry, task))) {
       const record = latestRun(records, gate.id);
       if (record?.state === "infra-error") return "needs-human";
       if (gate.kind === "review" && record?.state === "failed") return "needs-human";
+      // B2: a waiver without its waiver object is a protocol violation.
+      if (record?.state === "waived" && !record.waiver) return "needs-human";
     }
   }
-  if (quality.budget.used >= quality.budget.max) return "needs-human";
+  // M1: the budget is only consumed by an actual repair; a task that is still
+  // waiting for its first gate results must not look exhausted (or gated) here.
   return quality.status === "passed" ? "passed" : "active";
 }
 
@@ -694,9 +737,11 @@ const needsHuman = (run: Run, now: string): Run => ({
 
 /**
  * R3/§3.5: review rejections and infra errors always need a human and never
- * touch the budget; only a command failure (or findings without a gate run)
- * inside the budget produces a repair. An empty cause is a protocol violation
- * — fail closed instead of guessing.
+ * touch the budget; only a command failure inside the budget produces a
+ * repair. The cause must cite a real failed/invalid gate run of this task at
+ * its current fence (H3) — anything else (empty cause, someone else's record,
+ * a stale revision, a wrong digest, a passed record) fails closed without
+ * spending the budget.
  */
 export function requestRepair(
   run: Run,
@@ -707,12 +752,21 @@ export function requestRepair(
   if (!run.quality || !gatesOn(run)) return { run: needsHuman(run, now), action: "needs-human" };
   const task = run.tasks.find((entry) => entry.id === taskId);
   if (!task) return { run: needsHuman(run, now), action: "needs-human" };
+  // H3: validate the cited record — right task, current fence, failed/invalid.
   const record = cause.gateRunId ? run.quality.runs.find((entry) => entry.id === cause.gateRunId) : undefined;
-  const gate = record ? run.quality.gates.find((entry) => entry.id === record.gateId) : undefined;
-  const reviewRejection = gate?.kind === "review" && (record?.state === "failed" || record?.state === "invalid");
-  const infraError = record?.state === "infra-error";
+  const fence = fenceOf(task);
+  const cited =
+    record !== undefined &&
+    record.taskId === taskId &&
+    atFence(record, fence) &&
+    (record.state === "failed" || record.state === "invalid");
   const emptyCause = !cause.gateRunId && !(cause.findingIds && cause.findingIds.length > 0);
-  if (reviewRejection || infraError || emptyCause) {
+  if (!cited || emptyCause) {
+    return { run: needsHuman(run, now), action: "needs-human" };
+  }
+  const gate = record ? run.quality.gates.find((entry) => entry.id === record.gateId) : undefined;
+  // Review rejections still need a human (§8-5) even though the citation is valid.
+  if (gate?.kind === "review") {
     return { run: needsHuman(run, now), action: "needs-human" };
   }
   const budget = run.quality.budget;
@@ -859,27 +913,81 @@ export function auditDelivery(run: Run, now: string): DeliveryAudit {
     }
   }
 
-  // Independence (H2): surfaced, never masked.
-  for (const record of quality?.runs ?? []) {
-    if (record.kind === "review" && record.state === "passed" && record.independence && record.independence !== "ok") {
-      violations.push(`${record.taskId ?? "run"}: ${record.id} reviewed by ${record.by} without independence (${record.independence})`);
-      needsHuman = true;
+  // Independence (H2/H4): recomputed from the run's own data, never from a
+  // self-reported flag. A reviewer inside the implementer set fails the audit;
+  // a re-review by a prior reviewer (§8-5) passes but is marked best-effort.
+  const implementersOf = (taskId: string): Set<string> => {
+    const task = run.tasks.find((entry) => entry.id === taskId);
+    const set = new Set<string>();
+    if (task?.owner) set.add(task.owner);
+    if (task) {
+      for (const other of run.tasks) {
+        if (other.id !== taskId && other.owner && pathsOverlap(other.files, task.files)) set.add(other.owner);
+      }
     }
+    for (const repair of quality?.repairs ?? []) if (repair.taskId === taskId) set.add(repair.by);
+    return set;
+  };
+  for (const record of quality?.runs ?? []) {
+    if (record.kind !== "review" || record.state !== "passed" || record.by === "plugin") continue;
+    const taskId = record.taskId;
+    if (taskId === null) {
+      if (record.independence === "best-effort") {
+        warnings.push(`run-level review ${record.id} by ${record.by} is best-effort (no fresh reviewer was available)`);
+      }
+      continue;
+    }
+    if (implementersOf(taskId).has(record.by)) {
+      violations.push(`${taskId}: ${record.id} was reviewed by its implementer ${record.by}`);
+      continue;
+    }
+    const prior = (quality?.runs ?? []).some(
+      (other) => other.id !== record.id && other.kind === "review" && other.taskId === taskId && other.by === record.by,
+    );
+    if (prior) warnings.push(`${taskId}: ${record.id} re-reviewed by ${record.by} (best-effort: no fresh reviewer was available)`);
   }
 
-  // Acceptance coverage.
+  // B1: run-level gates are judged here, from each gate's latest record at
+  // run level — a task's verification never stands in for them.
   const coverage: DeliveryAudit["coverage"] = [];
-  if (enabled) {
-    for (const gate of quality!.gates.filter((entry) => entry.kind === "acceptance")) {
-      const records = quality!.runs.filter((entry) => entry.gateId === gate.id && isTerminal(entry));
-      const record = records.sort(byArrival).at(-1);
-      const state: GateState | "missing" = record?.state ?? "missing";
-      coverage.push({ criterion: gate.title, gateId: gate.id, state });
-      if (state === "missing") violations.push(`acceptance "${gate.title}" (${gate.id}) has no result`);
-      else if (state === "infra-error") {
-        needsHuman = true;
-        violations.push(`acceptance "${gate.title}" (${gate.id}) hit an infra error`);
-      } else if (state === "failed" || state === "invalid") violations.push(`acceptance "${gate.title}" (${gate.id}) ${state}`);
+  for (const entry of runLevelGateResults(run)) {
+    if (!entry.gate.required) continue;
+    const state: GateState | "missing" = entry.record?.state ?? "missing";
+    coverage.push({ criterion: entry.gate.title, gateId: entry.gate.id, state });
+    if (!runLevelSatisfied(entry)) violations.push(`run-level gate "${entry.gate.id}" not satisfied (latest: ${state})`);
+  }
+
+  // B1: a queued/running gate run means a verdict is still being formed — the
+  // audit cannot pass while one is open.
+  for (const record of activeGateRuns(run)) {
+    violations.push(`${record.id} is still ${record.state} for ${record.taskId ?? "the run"}`);
+  }
+
+  // Acceptance coverage (B3): each acceptance is judged together with the
+  // latest state of the command gate it is bound to.
+  for (const gate of quality?.gates ?? []) {
+    if (gate.kind !== "acceptance" || !gate.required) continue;
+    const bound = gate.commandGateId ? quality!.gates.find((entry) => entry.id === gate.commandGateId && entry.kind === "command") : undefined;
+    if (!bound) {
+      violations.push(`acceptance "${gate.title}" (${gate.id}) is bound to "${gate.commandGateId ?? "nothing"}", which is not a command gate of this run`);
+      coverage.push({ criterion: gate.title, gateId: gate.id, state: "missing" });
+      continue;
+    }
+    const record = latestRun(quality!.runs.filter((entry) => entry.gateId === gate.id), gate.id);
+    const state: GateState | "missing" = record === undefined || !isTerminal(record) || record.state === "stale" ? "missing" : record.state;
+    coverage.push({ criterion: gate.title, gateId: gate.id, state });
+    if (state === "missing") violations.push(`acceptance "${gate.title}" (${gate.id}) has no valid result`);
+    else if (record!.state === "infra-error") {
+      needsHuman = true;
+      violations.push(`acceptance "${gate.title}" (${gate.id}) hit an infra error`);
+    } else if (record!.state === "failed" || record!.state === "invalid") violations.push(`acceptance "${gate.title}" (${gate.id}) ${record!.state}`);
+    else if (record!.state === "waived" && !record!.waiver) violations.push(`acceptance "${gate.title}" (${gate.id}) was waived without a waiver`);
+    else if (record!.state === "passed") {
+      const command = latestRun(quality!.runs.filter((entry) => entry.gateId === bound.id), bound.id);
+      const commandState: GateState | "missing" = command === undefined || !isTerminal(command) || command.state === "stale" ? "missing" : command.state;
+      if (commandState === "missing") violations.push(`acceptance "${gate.title}" (${gate.id}): bound command gate ${bound.id} has no valid result`);
+      else if (command!.state === "waived" && !command!.waiver) violations.push(`acceptance "${gate.title}" (${gate.id}): bound command gate ${bound.id} was waived without a waiver`);
+      else if (command!.state !== "passed") violations.push(`acceptance "${gate.title}" (${gate.id}): bound command gate ${bound.id} is ${command!.state}`);
     }
   }
 
@@ -916,9 +1024,10 @@ export function auditDelivery(run: Run, now: string): DeliveryAudit {
   const findings = countFindings(quality?.runs ?? []);
   if (findings.blocker + findings.high > 0) violations.push(`${findings.blocker + findings.high} unresolved blocker/high finding(s)`);
 
-  // Required gates with no results at all.
+  // Required task-level gates with no results at all (run-level gates are
+  // handled by the B1 block above).
   for (const gate of quality?.gates ?? []) {
-    if (gate.kind === "acceptance" || !gate.required) continue;
+    if (gate.kind === "acceptance" || !gate.required || gate.applies === undefined) continue;
     if (!quality!.runs.some((record) => record.gateId === gate.id)) violations.push(`gate "${gate.id}" has no results`);
   }
   // Non-blocking gate failures are warnings.
@@ -1011,8 +1120,16 @@ export function normalizeQuality(quality: unknown): RunQuality {
       const severity = finding.severity === "blocker" || finding.severity === "high" || finding.severity === "medium" || finding.severity === "low" ? finding.severity : "low";
       return { ...finding, severity, problem: typeof finding.problem === "string" ? finding.problem : String(finding.message ?? ""), resolved: finding.resolved === true };
     }) as Finding[];
+    // H6: legacy records may miss structural fields — fill them (fail-closed:
+    // a record without a usable state is invalid, not passed).
+    const seq = typeof record.seq === "number" && Number.isFinite(record.seq) ? record.seq : 0;
     return {
       ...record,
+      seq,
+      id: typeof record.id === "string" && record.id ? record.id : `G${seq}`,
+      taskId: record.taskId === null || typeof record.taskId === "string" ? record.taskId : null,
+      taskRevision: typeof record.taskRevision === "number" && Number.isFinite(record.taskRevision) ? record.taskRevision : 0,
+      state: GATE_STATES.includes(record.state as GateState) ? record.state : "invalid",
       kind: kindOf(record.gateId),
       digest: typeof record.digest === "string" ? record.digest : "",
       summary: typeof record.summary === "string" ? record.summary : "",
@@ -1052,8 +1169,8 @@ export function normalizeQuality(quality: unknown): RunQuality {
     evidence,
     repairs,
     budget: {
-      max: typeof budget.max === "number" ? budget.max : MAX_REPAIRS,
-      used: typeof budget.used === "number" ? budget.used : 0,
+      max: typeof budget.max === "number" && Number.isFinite(budget.max) && budget.max >= 0 ? budget.max : MAX_REPAIRS,
+      used: typeof budget.used === "number" && Number.isFinite(budget.used) && budget.used >= 0 ? budget.used : 0,
     },
     status: base.status === "off" || base.status === "needs-human" || base.status === "passed" ? base.status : "active",
   };

@@ -3,7 +3,7 @@ import { describe, expect, it } from "vitest";
 import { addTasks, claimTask, completeTask, createRun, nextStep, normalizeRun, runFinished, upsertMember, type Brief, type Run } from "../src/shared/collab";
 import { logEvents, traceRun } from "../src/shared/flow";
 import {
-  activeGateRuns, applyGateResult, auditDelivery, byArrival, classifyPath, covers, forbiddenOf, gateApplies, gatesOn,
+  activeGateRuns, applyGateResult, auditDelivery, byArrival, classifyPath, covers, dispatchableGates, forbiddenOf, gateApplies, gatesOn,
   MAX_REPAIRS, MAX_TIMEOUT_MS, matchPath, maxRepairsOf, normalizeQuality, pendingGates, pickReviewer, qualityBlocksFinish,
   requestRepair, resolveGates, scopeOf, staleRuns, traceQuality, verificationOf,
   type GateResultInput, type GateRun, type GateSpec, type RunQuality, type TaskVerification,
@@ -32,12 +32,22 @@ const plain = (done = false) => {
 
 const worked = (run: Run, agentId: string, taskId: string) => completeTask(claimTask(run, agentId, taskId, T0).run, agentId, taskId, "did it", T0).run;
 
-/** Both tasks done by two members — nothing left to dispatch, so nextStep reaches the gates branch. */
+/** Both tasks done by two members, both idle — round-complete, so nextStep reaches the gates branch (which now sits after roundComplete, §3.5). */
 const allDone = () => {
   let run = upsertMember(plain(), { role: "writer", agentId: "m2", title: "writer#1", task: "" }, T0);
   run = upsertMember(run, { role: "api", agentId: "m1", title: "api#1", task: "" }, T0);
   run = worked(run, "m1", "T1");
-  return worked(run, "m2", "T2");
+  run = worked(run, "m2", "T2");
+  return { ...run, members: run.members.map((member) => ({ ...member, state: "done" as const })) };
+};
+
+/** A delegation run whose single task is done (and idle) — delegation goes through gates too (H1). */
+const delegated = () => {
+  const created = createRun({ id: "D1", leadAgentId: "lead1", workspaceId: "w", mode: "delegation", title: "Login", brief, planApproval: false, now: T0 });
+  const run = addTasks(created, [{ title: "Endpoint", role: "api", files: ["src/api.ts"] }], "lead", T0).run;
+  const staffed = upsertMember(run, { role: "api", agentId: "m1", title: "api#1", task: "" }, T0);
+  const done = worked(staffed, "m1", "T1");
+  return { ...done, members: done.members.map((member) => ({ ...member, state: "done" as const })) };
 };
 
 /** Turns a run into a gated one: the team's command gates plus the brief's acceptance lines. */
@@ -117,9 +127,16 @@ describe("resolveGates", () => {
     expect(gates.every((gate) => typeof gate.required === "boolean" && gate.title.length > 0)).toBe(true);
   });
 
-  it("drops acceptance gates that cannot bind to a command gate in the same run (§3.4)", () => {
-    expect(resolveGates(undefined, brief)).toEqual([]);
-    expect(resolveGates({ gates: [{ id: "acc", kind: "acceptance", title: "orphan", commandGateId: "nope", required: true, source: "team" }] }, null)).toEqual([]);
+  it("throws on acceptance gates that cannot bind to a command gate of the same run, regardless of order (§3.4, B4)", () => {
+    expect(() => resolveGates(undefined, brief)).toThrow(/no command gate/);
+    expect(() => resolveGates({ gates: [{ id: "acc", kind: "acceptance", title: "orphan", commandGateId: "nope", required: true, source: "team" }] }, null)).toThrow(/not a command gate/);
+    expect(() => resolveGates({ gates: [{ id: "acc", kind: "acceptance", title: "self", commandGateId: "acc", required: true, source: "team" }] }, null)).toThrow(/not a command gate/);
+    // Order-independence: an acceptance listed before its command still resolves.
+    const gates = resolveGates(undefined, null, [
+      { id: "acc", kind: "acceptance", title: "bound", commandGateId: "typecheck", required: true, source: "lead" },
+      { id: "typecheck", kind: "command", command: "npm run -s typecheck", title: "Typecheck", required: true, source: "lead" },
+    ]);
+    expect(gates.find((gate) => gate.id === "acc")).toMatchObject({ commandGateId: "typecheck", kind: "acceptance" });
   });
 
   it("defaults the repair budget to MAX_REPAIRS and lets the team override it (M2)", () => {
@@ -198,10 +215,13 @@ describe("scopeOf derives a task's scope fresh on every call", () => {
 });
 
 describe("covers requires the changed paths to be a superset", () => {
-  it("covers a required file through a folder prefix but not through a sibling (S1-e)", () => {
+  it("covers a required file through a folder prefix, but never the reverse direction (S1-e, B5)", () => {
     expect(covers(["src/"], ["src/api.ts", "src/other.ts"])).toBe(true);
     expect(covers(["src/api.ts"], ["src/api.ts"])).toBe(true);
     expect(covers(["src/b.ts"], ["src/a.ts"])).toBe(false);
+    // B5: a single file does not cover its parent folder — the changed paths
+    // must be the superset, not the requirement.
+    expect(covers(["src/api.ts"], ["src/"])).toBe(false);
     expect(covers([], [])).toBe(true);
     expect(covers(["src/"], [])).toBe(true);
   });
@@ -222,13 +242,17 @@ describe("gate applicability and pending gates", () => {
     expect(gateApplies(TYPECHECK, { ...task, files: ["web/x.ts"] })).toBe(false);
     expect(gateApplies({ ...TYPECHECK, applies: { roles: ["writer"] } }, task)).toBe(false);
     expect(gateApplies({ ...TYPECHECK, applies: { roles: ["api"] } }, { ...task, role: null })).toBe(false);
-    expect(gateApplies({ ...REVIEW, applies: undefined }, task)).toBe(true);
+    // B1: a gate with no applies is a run-level gate — its records carry
+    // taskId null and it never applies to a task.
+    expect(gateApplies({ ...REVIEW, applies: undefined }, task)).toBe(false);
   });
 
   it("lists done tasks that are not gate-verified — pending, failed, needs-human, or stale (M1)", () => {
     const run = gated(plain(true));
     expect(pendingGates(run).map((task) => task.id)).toEqual(["T1"]);
-    expect(pendingGates(gated(plain(true), {}, []))).toEqual([]);
+    // A brief with acceptance lines but no command gate cannot build gates at all (B4) —
+    // resolveGates throws for it, so a no-gate run needs an acceptance-free brief.
+    expect(pendingGates(gated({ ...plain(true), brief: { ...brief, acceptance: [] } }, {}, []))).toEqual([]);
     expect(pendingGates(gated(plain(false)))).toEqual([]);
     expect(pendingGates(plain(true))).toEqual([]);
     expect(gatesOn(plain(true))).toBe(false);
@@ -251,6 +275,9 @@ describe("gate applicability and pending gates", () => {
     const digested = withVerification(gated(plain(true)), "T1", { revision: 1, digest: "abc" });
     const old = { ...digested.quality!, runs: [record({ id: "G0", seq: 0, taskRevision: 1, digest: "zzz" })] };
     expect(staleRuns({ ...digested, quality: old }, "T1").map((entry) => entry.id)).toEqual(["G0"]);
+    // B2: an empty or omitted digest is not a wildcard — the record is stale.
+    const empty = { ...digested.quality!, runs: [record({ id: "G0", seq: 0, taskRevision: 1, digest: "" })] };
+    expect(staleRuns({ ...digested, quality: empty }, "T1")).toHaveLength(1);
     expect(staleRuns(gated(plain(true)), "T2")).toEqual([]);
     expect(staleRuns(plain(true), "T1")).toEqual([]);
   });
@@ -261,6 +288,14 @@ describe("gate applicability and pending gates", () => {
     const digested = withVerification(gated(plain(true)), "T1", { revision: 1, digest: "new" });
     const old = { ...digested.quality!, runs: [record({ id: "G0", seq: 0, taskRevision: 1, digest: "old" })] };
     expect(verificationOf({ ...digested, quality: old }, digested.tasks[0]!)).toBe("pending");
+    // B1: an open (queued/running) run re-forms the verdict — even after a pass.
+    const running = gated(plain(true), { runs: [record({ id: "G1", seq: 1, state: "running", finishedAt: undefined })] }, [TYPECHECK]);
+    expect(verificationOf(running, running.tasks[0]!)).toBe("pending");
+    const passedThenRunning = gated(plain(true), { runs: [record({}), record({ id: "G2", seq: 2, state: "running", finishedAt: undefined })] }, [TYPECHECK]);
+    expect(verificationOf(passedThenRunning, passedThenRunning.tasks[0]!)).toBe("pending");
+    // B2: waived without its waiver object proves nothing.
+    const bare = gated(plain(true), { runs: [record({ state: "waived", by: "user", summary: "trust me" })] }, [TYPECHECK]);
+    expect(verificationOf(bare, bare.tasks[0]!)).toBe("failed");
     expect(verificationOf(stale0(), stale0().tasks[0]!)).toBe("stale");
     function stale0(): Run {
       const run = withVerification(gated(plain(true)), "T1", { state: "passed", gateRuns: ["GX"] });
@@ -268,10 +303,11 @@ describe("gate applicability and pending gates", () => {
     }
   });
 
-  it("orders records by seq first — wall time is only a tie-breaker (B3)", () => {
+  it("orders records by seq only — wall time never decides (B3, L3)", () => {
     const laterButLower = record({ id: "A", seq: 1, state: "passed", startedAt: at(90), finishedAt: at(90) });
     const earlierButHigher = record({ id: "B", seq: 2, state: "failed", startedAt: T0, finishedAt: T0 });
     expect([...[earlierButHigher, laterButLower]].sort(byArrival)).toEqual([laterButLower, earlierButHigher]);
+    expect(byArrival(laterButLower, { ...earlierButHigher, seq: 1 })).toBe(0);
   });
 });
 
@@ -348,6 +384,28 @@ describe("applyGateResult fences, dedupes, and recomputes verification", () => {
     expect(runs[1]).toMatchObject({ gateId: "test", kind: "command" });
   });
 
+  it("stays idempotent after a seq collision: the same result replayed changes nothing (H5, M5)", () => {
+    const first = applyGateResult(gated(plain(true)), result(), at(1)).run;
+    const collided = applyGateResult(first, result({ gateId: "test" }), at(2)).run; // seq 1 taken → renumbered
+    expect((collided.quality?.runs ?? []).map((entry) => entry.seq)).toEqual([1, 2]);
+    const replay = applyGateResult(collided, result(), at(3));
+    expect(replay.rejected).toBeUndefined();
+    expect(replay.run).toBe(collided);
+    expect((replay.run.quality?.runs ?? []).map((entry) => entry.seq)).toEqual([1, 2]);
+  });
+
+  it("keeps a same-content result from another author distinct instead of overriding (seq-replay probe)", () => {
+    const first = applyGateResult(gated(plain(true), {}, [TYPECHECK]), result(), at(1)).run;
+    const foreign = applyGateResult(first, result({ by: "m2" }), at(2)).run;
+    expect(foreign.quality?.runs).toHaveLength(2);
+    expect(foreign.quality?.runs[1]).toMatchObject({ by: "m2", seq: 2, id: "G2" });
+  });
+
+  it("stores evidence as referenced ids (H6)", () => {
+    const { run } = applyGateResult(gated(plain(true), { evidence: [{ id: "E1", kind: "changed-paths", content: "[]", capturedAt: T0, capturedBy: "plugin" }] }), result({ evidence: ["E1"] }), at(1));
+    expect(run.quality?.runs[0]?.evidence).toEqual(["E1"]);
+  });
+
   it("flips the run to needs-human on an infra error, and back to active when a retry passes (H3)", () => {
     const one = gated(plain(true), {}, [TYPECHECK]);
     const infra = applyGateResult(one, result({ state: "infra-error", summary: "npm not found" }), at(1)).run;
@@ -421,12 +479,39 @@ describe("requestRepair spends the budget and honors infra errors and review rej
   });
 
   it("honors the team's maxRepairs instead of the default (M2)", () => {
-    const run = gated(plain(true), { budget: { max: 1, used: 0 } });
-    const first = requestRepair(run, "T1", { findingIds: ["F1"] }, at(1));
+    const run = gated(plain(true), { budget: { max: 1, used: 0 }, runs: [record({ state: "failed", summary: "no" })] });
+    const first = requestRepair(run, "T1", { gateRunId: "G1", findingIds: ["F1"] }, at(1));
     expect(first.action).toBe("repair");
-    const second = requestRepair(first.run, "T1", { findingIds: ["F1"] }, at(2));
+    const second = requestRepair(first.run, "T1", { gateRunId: "G1", findingIds: ["F1"] }, at(2));
     expect(second.action).toBe("needs-human");
     expect(second.run.quality?.budget).toEqual({ max: 1, used: 1 });
+  });
+
+  it("keeps a zero-budget run active while gates are merely pending — the budget is spent by repairs, not waiting (M1)", () => {
+    const waiting = applyGateResult(gated(plain(true), { budget: { max: 0, used: 0 } }), result(), at(1)).run;
+    expect(waiting.quality?.status).toBe("active");
+    const failed = applyGateResult(gated(plain(true), { budget: { max: 0, used: 0 } }), result({ state: "failed", summary: "nope" }), at(1)).run;
+    const exhausted = requestRepair(failed, "T1", { gateRunId: "G1" }, at(2));
+    expect(exhausted.action).toBe("needs-human");
+    expect(exhausted.run.quality?.budget).toEqual({ max: 0, used: 0 });
+    expect(exhausted.run.quality?.repairs).toEqual([]);
+  });
+
+  it("validates the cited gate run: wrong task, stale revision, wrong digest, passed state, or an unknown record all fail closed (H3)", () => {
+    const base = failedRun();
+    const probes: [string, Run, () => { action: string }][] = [
+      ["someone else's record", base, () => requestRepair(base, "T2", { gateRunId: "G1" }, at(1))],
+      ["an older revision", withVerification(base, "T1", { revision: 1 }), () => requestRepair(withVerification(base, "T1", { revision: 1 }), "T1", { gateRunId: "G1" }, at(1))],
+      ["a digest mismatch", withVerification(base, "T1", { revision: 0, digest: "abc" }), () => requestRepair(withVerification(base, "T1", { revision: 0, digest: "abc" }), "T1", { gateRunId: "G1" }, at(1))],
+      ["a record that did not fail", gated(plain(true), { runs: [record({ state: "passed", summary: "ok" })] }, [TYPECHECK]), () => requestRepair(gated(plain(true), { runs: [record({ state: "passed", summary: "ok" })] }, [TYPECHECK]), "T1", { gateRunId: "G1" }, at(1))],
+      ["an unknown record", base, () => requestRepair(base, "T1", { gateRunId: "GX" }, at(1))],
+      ["findings without a gate run", base, () => requestRepair(base, "T1", { findingIds: ["F1"] }, at(1))],
+    ];
+    for (const [label, run, probe] of probes) {
+      const outcome = probe();
+      expect(outcome.action, label).toBe("needs-human");
+      expect(run.quality?.budget.used, label).toBe(0);
+    }
   });
 });
 
@@ -544,6 +629,24 @@ describe("auditDelivery judges the whole delivery, fail-closed", () => {
     expect(audit.gaps.some((gap) => gap.includes("Session persists"))).toBe(true);
     const waived = { ...quality, runs: [...quality.runs, record({ id: "G5", seq: 5, gateId: "acceptance:2", taskId: null, state: "waived", by: "user", summary: "pre-existing", waiver: { by: "user", reason: "pre-existing", at: T0 } })] };
     expect(audited({ ...run, quality: waived }).verdict).toBe("pass");
+    // B2: a waiver without its waiver object is not a waiver.
+    const bare = { ...quality, runs: [...quality.runs, record({ id: "G5", seq: 5, gateId: "acceptance:2", taskId: null, state: "waived", by: "user", summary: "trust me" })] };
+    const bareAudit = audited({ ...run, quality: bare });
+    expect(bareAudit.verdict).toBe("fail");
+    expect(bareAudit.gaps.join("\n")).toContain("waived without a waiver");
+  });
+
+  it("fails an acceptance bound to a missing or failed command gate, judged from the latest records (B3)", () => {
+    const run = clean(gated(plain(true)));
+    const orphan = { ...run.quality!, gates: run.quality!.gates.map((gate) => (gate.id === "acceptance:1" ? { ...gate, commandGateId: "nope" } : gate)) as GateSpec[] };
+    const audit = auditDelivery({ ...run, quality: orphan }, at(9));
+    expect(audit.verdict).toBe("fail");
+    expect(audit.gaps.join("\n")).toContain('bound to "nope", which is not a command gate');
+    expect(audit.coverage).toContainEqual({ criterion: "Sign-in works", gateId: "acceptance:1", state: "missing" });
+    const broken = { ...run.quality!, runs: run.quality!.runs.map((entry) => (entry.id === "G1" ? { ...entry, state: "failed" as const, summary: "type errors" } : entry)) };
+    const bound = auditDelivery({ ...run, quality: broken }, at(9));
+    expect(bound.verdict).toBe("fail");
+    expect(bound.gaps.join("\n")).toContain("bound command gate typecheck is failed");
   });
 
   it("fails on forbidden, out-of-scope, illegal, or malformed changed paths; releases only via allowedArtifacts (B2, S1-d, M5)", () => {
@@ -573,16 +676,44 @@ describe("auditDelivery judges the whole delivery, fail-closed", () => {
     expect(malformed.gaps.join("\n")).toContain("E9 is malformed");
   });
 
-  it("fails when a review did not cover the task's files, and escalates best-effort reviews (H1, H2)", () => {
+  it("fails when a review did not cover the task's files (H1)", () => {
     const run = clean(gated(plain(true)));
     const narrow = auditDelivery(reviewed(run, ["src/b.ts"]), at(9));
     expect(narrow.verdict).toBe("fail");
     expect(narrow.gaps.join("\n")).toContain("did not cover src/api.ts");
     const covered = auditDelivery(reviewed(run, ["src/api.ts"]), at(9));
     expect(covered.verdict).toBe("pass");
-    const bestEffort = auditDelivery(reviewed(run, ["src/api.ts"], { independence: "best-effort" }), at(9));
-    expect(bestEffort.verdict).toBe("needs-human");
-    expect(bestEffort.gaps.join("\n")).toContain("without independence (best-effort)");
+  });
+
+  it("recomputes independence from the run's data: implementer reviews fail, re-reviews pass marked best-effort (H2/H4, §8-5)", () => {
+    const run = clean(gated(plain(true)));
+    // A reviewer inside the implementer set fails the audit — regardless of what the record claims.
+    const implementer = auditDelivery(reviewed(run, ["src/api.ts"], { by: "m1" }), at(9));
+    expect(implementer.verdict).toBe("fail");
+    expect(implementer.gaps.join("\n")).toContain("reviewed by its implementer m1");
+    // A re-review by a prior reviewer passes but is marked best-effort (§8-5: pass and mark).
+    const prior = reviewed(run, ["src/api.ts"], { by: "m3" });
+    const reReview = auditDelivery({ ...prior, quality: { ...prior.quality!, runs: [...prior.quality!.runs, record({ id: "GR0", seq: 89, gateId: "review", kind: "review", state: "failed", by: "m3", summary: "no" })] } }, at(9));
+    expect(reReview.verdict).toBe("pass");
+    expect(reReview.gaps.join("\n")).toContain("re-reviewed by m3 (best-effort");
+    // A self-reported best-effort flag is ignored: the recompute decides.
+    const claimed = auditDelivery(reviewed(run, ["src/api.ts"], { by: "m3", independence: "best-effort" }), at(9));
+    expect(claimed.verdict).toBe("pass");
+    expect(claimed.gaps.join("\n")).not.toContain("best-effort");
+  });
+
+  it("grows the review requirement from standalone changed-path captures too (M2)", () => {
+    const base = reviewed(clean(gated(plain(true))), ["src/api.ts"]);
+    const standalone = { id: "E9", kind: "changed-paths" as const, content: JSON.stringify(["docs/extra.md"]), capturedAt: T0, capturedBy: "plugin" };
+    const grown = auditDelivery({ ...base, quality: { ...base.quality!, evidence: [...base.quality!.evidence, standalone] } }, at(9));
+    expect(grown.verdict).toBe("fail");
+    expect(grown.gaps.join("\n")).toContain("did not cover docs/extra.md");
+    // A capture attached to the review run itself is the review's own claim — it never grows the requirement
+    // (docs/ stays released so the path itself trips nothing: only the requirement is under test here).
+    const reviewCapture = { id: "E10", kind: "changed-paths" as const, gateRunId: "GR1", taskId: "T1", taskRevision: 0, content: JSON.stringify(["docs/extra.md"]), capturedAt: T0, capturedBy: "plugin" };
+    const owned = { ...base.quality!, allowedArtifacts: ["docs/"], runs: base.quality!.runs.map((entry) => (entry.id === "GR1" ? { ...entry, evidence: ["ER1", "E10"] } : entry)), evidence: [...base.quality!.evidence, reviewCapture] };
+    const excluded = auditDelivery({ ...base, quality: owned }, at(9));
+    expect(excluded.verdict).toBe("pass");
   });
 
   it("fails on unresolved blocker or high findings (as counts), and only warns about non-blocking gates", () => {
@@ -634,13 +765,76 @@ describe("runFinished and nextStep honor pending quality (M3, §5.1 S1-a)", () =
   it("does not repeat the gates step while a gate run is queued or running (M5)", () => {
     const run = gated(allDone(), { runs: [record({ id: "G8", seq: 8, state: "running", finishedAt: undefined })] });
     expect(activeGateRuns(run)).toHaveLength(1);
-    expect(nextStep(run).kind).not.toBe("gates");
+    expect(nextStep(run)).toEqual({ kind: "next-round", round: 2 });
+  });
+
+  it("schedules gates per task: a task with a running gate run waits while others proceed (M3)", () => {
+    const blocked = gated(allDone(), { runs: [record({ id: "G8", seq: 8, state: "running", finishedAt: undefined })] });
+    expect(dispatchableGates(blocked).map((task) => task.id)).toEqual([]);
+    const docs: GateSpec = { id: "docs", kind: "command", command: "txt", title: "Docs", required: true, applies: { files: ["docs/"] }, source: "team" };
+    const other = gated(allDone(), { runs: [record({ id: "G8", seq: 8, gateId: "test", taskId: "T2", state: "running", finishedAt: undefined })] }, [TYPECHECK, TEST, docs]);
+    expect(dispatchableGates(other).map((task) => task.id)).toEqual(["T1"]);
+    expect(nextStep(other)).toEqual({ kind: "gates", taskIds: ["T1"] });
   });
 
   it("leaves ungated and delegation runs untouched (worker zero-change)", () => {
     const off = gated(allDone(), { status: "off" });
     expect(nextStep(off)).toEqual(nextStep(allDone()));
     expect(nextStep({ ...off, round: 2 })).toEqual(nextStep({ ...allDone(), round: 2 }));
+  });
+});
+
+describe("run-level gates are judged at run level (B1)", () => {
+  const RUNGATE: GateSpec = { id: "delivery", kind: "command", command: "npm run -s build", title: "Delivery build", required: true, source: "lead" };
+  const base = () => ({ ...clean(gated(allDone())), round: 2 });
+  const withRunGate = (run: Run, records: GateRun[]): Run => ({
+    ...run,
+    quality: { ...run.quality!, gates: [...run.quality!.gates, RUNGATE], runs: [...run.quality!.runs, ...records] },
+  });
+
+  it("blocks the finish while a required run-level gate has no passing record — task verifications never stand in for it", () => {
+    const missing = withRunGate(base(), []);
+    expect(qualityBlocksFinish(missing)).toBe(true);
+    expect(runFinished(missing)).toBe(false);
+    const ok = withRunGate(base(), [record({ id: "G7", seq: 7, gateId: "delivery", taskId: null, summary: "built" })]);
+    expect(qualityBlocksFinish(ok)).toBe(false);
+    expect(runFinished(ok)).toBe(true);
+    expect(auditDelivery(ok, at(9)).verdict).toBe("pass");
+  });
+
+  it("follows the LATEST run-level record: passed then failed blocks the delivery, failed then passed clears", () => {
+    const regressed = withRunGate(base(), [
+      record({ id: "G7", seq: 7, gateId: "delivery", taskId: null, summary: "built" }),
+      record({ id: "G8", seq: 8, gateId: "delivery", taskId: null, state: "failed", summary: "build broke" }),
+    ]);
+    const audit = auditDelivery(regressed, at(9));
+    expect(audit.verdict).toBe("fail");
+    expect(audit.gaps.join("\n")).toContain('run-level gate "delivery" not satisfied (latest: failed)');
+    expect(audit.coverage).toContainEqual({ criterion: "Delivery build", gateId: "delivery", state: "failed" });
+    expect(qualityBlocksFinish(regressed)).toBe(true);
+    expect(runFinished(regressed)).toBe(false);
+    const recovered = withRunGate(base(), [
+      record({ id: "G7", seq: 7, gateId: "delivery", taskId: null, state: "failed", summary: "build broke" }),
+      record({ id: "G8", seq: 8, gateId: "delivery", taskId: null, summary: "built" }),
+    ]);
+    expect(auditDelivery(recovered, at(9)).verdict).toBe("pass");
+    expect(runFinished(recovered)).toBe(true);
+  });
+});
+
+describe("delegation runs go through gates too (H1)", () => {
+  it("keeps a gated delegation run open and returns the gates step before notifying the lead", () => {
+    const pending = gated(delegated());
+    expect(pendingGates(pending).map((task) => task.id)).toEqual(["T1"]);
+    expect(runFinished(pending)).toBe(false);
+    expect(nextStep(pending)).toEqual({ kind: "gates", taskIds: ["T1"] });
+  });
+
+  it("lets a gated delegation run finish once gates pass, like the ungated one", () => {
+    const resolved = clean(gated(delegated()));
+    expect(qualityBlocksFinish(resolved)).toBe(false);
+    expect(runFinished(resolved)).toBe(true);
+    expect(nextStep(resolved)).toEqual(nextStep(delegated()));
   });
 });
 
@@ -664,8 +858,8 @@ describe("traceQuality and the flow events", () => {
     const waived = { ...before, quality: { ...before.quality!, runs: [record({ state: "waived", by: "user", summary: "pre-existing", waiver: { by: "user", reason: "pre-existing", at: T0 } })] } };
     expect(traceQuality(before, waived)[0]).toMatchObject({ component: "gates", action: "waive", from: "user" });
     // L1: the repair request goes to the agent that will repair, not to nobody.
-    const repaired = requestRepair(afterGate, "T1", { gateRunId: "G1", findingIds: ["F1"] }, at(2)).run;
-    expect(traceQuality(afterGate, repaired)[0]).toMatchObject({ component: "gates", action: "repair", direction: "out", from: "plugin", to: ["m1"], subject: "T1", note: "repair #1" });
+    const repaired = requestRepair(afterFail, "T1", { gateRunId: "G2", findingIds: ["F1"] }, at(2)).run;
+    expect(traceQuality(afterFail, repaired)[0]).toMatchObject({ component: "gates", action: "repair", direction: "out", from: "plugin", to: ["m1"], subject: "T1", note: "repair #1" });
     const attention = { ...afterGate, quality: { ...afterGate.quality!, status: "needs-human" as const } };
     expect(traceQuality(afterGate, attention)[0]).toMatchObject({ component: "gates", action: "attention", note: "needs-human" });
     expect(traceQuality(attention, afterGate)[0]).toMatchObject({ component: "gates", action: "resume", from: "plugin" });
@@ -684,13 +878,13 @@ describe("traceQuality and the flow events", () => {
     run = step(run, (current) => applyGateResult(current, result({ state: "failed", summary: "2 errors", seq: 1 }), at(1)).run, 1);
     run = step(run, (current) => requestRepair(current, "T1", { gateRunId: "G1", findingIds: ["F1"] }, at(2)).run, 2);
     run = step(run, (current) => applyGateResult(withVerification(current, "T1", { revision: 1 }), result({ taskRevision: 1, seq: 2, summary: "clean" }), at(3)).run, 3);
-    const picks = run.events.map((event) => `${event.component}:${event.action}:${event.direction}:${event.from}>${event.to.join("+")}:${event.subject}`);
-    expect(picks.filter((pick) => pick.startsWith("gates") || pick.startsWith("audit") || pick.startsWith("tasks"))).toEqual([
-      "gates:fail:in:plugin>T1:T1",
-      "gates:repair:out:plugin>m1:T1",
-      "gates:verify:in:plugin>T1:T1",
+    const gates = run.events.filter((event) => event.component === "gates");
+    expect(gates.map((event) => [event.seq, event.action, event.subject, event.note])).toEqual([
+      [1, "fail", "T1", "typecheck: 2 errors"],
+      [2, "repair", "T1", "repair #1"],
+      [3, "verify", "T1", "typecheck: clean"],
     ]);
-    expect(picks).toMatchSnapshot();
+    expect(run.events).toMatchSnapshot();
   });
 
   it("is pure: quality.ts imports only types from siblings and nothing from node", () => {
@@ -786,5 +980,30 @@ describe("normalize keeps old runs and old quality shapes working (L2, H4)", () 
   it("keeps a full quality model intact through normalize", () => {
     const run = clean(gated(plain(true)));
     expect(normalizeRun(run).quality).toEqual(run.quality);
+  });
+
+  it("accepts runs the frozen 7486213 normalizeRun had not touched yet (M4)", () => {
+    // A raw run from the createRun era: tasks still lack the feedback/returnedBy fields
+    // that the old normalizeRun filled in — the new one must land on the same shape.
+    const raw = {
+      ...legacyRun(),
+      tasks: [{ id: "T1", title: "Endpoint", detail: "", role: "api", deps: [], files: ["src/api.ts"], state: "done", owner: "m1", ownerTitle: "", result: "", plan: null, createdBy: "lead", updatedAt: T0 }],
+    } as unknown as Run;
+    expect(normalizeRun(raw)).toEqual(legacyRun());
+    expect(normalizeRun(normalizeRun(raw))).toEqual(legacyRun());
+  });
+
+  it("fills required fields on legacy gate runs and sanitizes the budget (H6)", () => {
+    const legacy = {
+      runs: [
+        { gateId: "typecheck", kind: "command", startedAt: T0, finishedAt: T0, summary: "", evidence: [], findings: [] },
+        { seq: 7, gateId: "test", kind: "command", state: "bogus", startedAt: T0, finishedAt: T0, summary: "", evidence: [], findings: [] },
+      ],
+      budget: { max: Number.NaN, used: -2 },
+    } as unknown as Parameters<typeof normalizeQuality>[0];
+    const normalized = normalizeQuality(legacy)!;
+    expect(normalized.runs[0]).toMatchObject({ id: "G0", seq: 0, taskId: null, taskRevision: 0, state: "invalid" });
+    expect(normalized.runs[1]).toMatchObject({ id: "G7", seq: 7, taskId: null, taskRevision: 0, state: "invalid" });
+    expect(normalized.budget).toEqual({ max: MAX_REPAIRS, used: 0 });
   });
 });

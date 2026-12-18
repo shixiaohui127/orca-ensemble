@@ -318,6 +318,7 @@ __export(prompt_exports, {
 
 // src/shared/quality.ts
 var QUALITY_VERSION = 1;
+var GATE_STATES = ["queued", "running", "passed", "failed", "invalid", "infra-error", "waived", "stale"];
 var MAX_REPAIRS = 3;
 var PROTECTED_PATTERNS = [".git/", ".orca/", ".agents/runs/", ".env*", "secrets/", "*.key", "*.pem"];
 var RELEASABLE_DEFAULTS = ["node_modules/", "dist/", "build/", "out/", "coverage/"];
@@ -342,18 +343,18 @@ var matchPath = (pattern, path) => {
   return windowsMatch(parts, segments);
 };
 function covers(changedPaths, required2) {
-  return required2.every((file) => changedPaths.some((path) => matchPath(file, path) || matchPath(path, file)));
+  return required2.every((file) => changedPaths.some((path) => matchPath(path, file)));
 }
 var pathsOverlap = (a, b) => a.some((x) => b.some((y) => matchPath(x, y) || matchPath(y, x)));
 var gatesOn = (run) => run.quality !== void 0 && run.quality.status !== "off";
 function gateApplies(gate, task) {
   const applies = gate.applies;
-  if (!applies) return true;
+  if (!applies) return false;
   const fileHit = !applies.files?.length || pathsOverlap(applies.files, task.files);
   const roleHit = !applies.roles?.length || task.role !== null && applies.roles.includes(task.role);
   return fileHit && roleHit;
 }
-var byArrival = (a, b) => a.seq - b.seq || (a.finishedAt ?? a.startedAt).localeCompare(b.finishedAt ?? b.startedAt);
+var byArrival = (a, b) => a.seq - b.seq;
 var isTerminal = (record) => !["queued", "running"].includes(record.state);
 var latestRun = (records, gateId) => records.filter((record) => record.gateId === gateId).sort(byArrival).at(-1);
 function activeGateRuns(run) {
@@ -364,6 +365,11 @@ var fenceOf = (task) => ({
   digest: task.verification?.digest,
   gateRuns: task.verification?.gateRuns ?? []
 });
+function atFence(entry, fence) {
+  if (entry.taskRevision !== fence.revision) return false;
+  if (fence.digest !== void 0 && fence.digest !== "") return entry.digest === fence.digest;
+  return true;
+}
 function evidenceEntries(run, record) {
   const quality = run.quality;
   const paths = [];
@@ -384,11 +390,15 @@ function reviewRequirement(run, task) {
   const quality = run.quality;
   if (!quality) return [...task.files];
   const required2 = new Set(task.files);
-  const fromRuns = new Set(
-    quality.runs.filter((entry) => entry.taskId === task.id && entry.kind !== "review").flatMap((entry) => entry.evidence)
+  const fromReviews = new Set(
+    quality.runs.filter((entry) => entry.kind === "review" && entry.taskId === task.id).flatMap((entry) => entry.evidence)
+  );
+  const fromOthers = new Set(
+    quality.runs.filter((entry) => !(entry.kind === "review" && entry.taskId === task.id)).flatMap((entry) => entry.evidence)
   );
   for (const entry of quality.evidence) {
-    if (!fromRuns.has(entry.id) || entry.kind !== "changed-paths") continue;
+    if (entry.kind !== "changed-paths") continue;
+    if (fromReviews.has(entry.id) && !fromOthers.has(entry.id)) continue;
     try {
       const parsed = JSON.parse(entry.content ?? "");
       if (Array.isArray(parsed)) {
@@ -416,9 +426,8 @@ function verificationOf(run, task) {
   const v = task.verification;
   if (v && v.gateRuns.length > 0 && v.gateRuns.some((id) => !quality.runs.some((record) => record.id === id))) return "stale";
   const fence = fenceOf(task);
-  const records = quality.runs.filter(
-    (entry) => isTerminal(entry) && entry.taskId === task.id && entry.taskRevision === fence.revision && (fence.digest === void 0 || fence.digest === "" || entry.digest === "" || entry.digest === fence.digest)
-  );
+  if (quality.runs.some((entry) => entry.taskId === task.id && !isTerminal(entry) && atFence(entry, fence))) return "pending";
+  const records = quality.runs.filter((entry) => isTerminal(entry) && entry.taskId === task.id && atFence(entry, fence));
   const applicable = quality.gates.filter((gate) => gate.kind !== "acceptance" && gateApplies(gate, task));
   const required2 = applicable.filter((gate) => gate.required);
   if (required2.length === 0) return v?.state === "waived" ? "waived" : "passed";
@@ -430,7 +439,8 @@ function verificationOf(run, task) {
     else if (record.state === "infra-error") rank = 3;
     else if (record.state === "failed" || record.state === "invalid") rank = 2;
     else if (record.state === "passed" && gate.kind === "review") rank = reviewCovers(run, record, task).ok ? 0 : 2;
-    else rank = record.state === "passed" || record.state === "waived" ? 0 : 1;
+    else if (record.state === "waived") rank = record.waiver ? 0 : 2;
+    else rank = record.state === "passed" ? 0 : 1;
     worst = Math.max(worst, rank);
   }
   return ["passed", "pending", "failed", "needs-human"][worst];
@@ -443,7 +453,20 @@ function pendingGates(run) {
     return state !== "passed" && state !== "waived";
   });
 }
-var qualityBlocksFinish = (run) => gatesOn(run) && (pendingGates(run).length > 0 || run.quality.status === "needs-human");
+function runLevelGateResults(run) {
+  if (!gatesOn(run)) return [];
+  const nullRecords = run.quality.runs.filter((entry) => entry.taskId === null);
+  return run.quality.gates.filter((gate) => gate.kind !== "acceptance" && gate.applies === void 0).map((gate) => ({ gate, record: latestRun(nullRecords, gate.id) }));
+}
+var runLevelSatisfied = (entry) => entry.record !== void 0 && isTerminal(entry.record) && (entry.record.state === "passed" || entry.record.state === "waived" && entry.record.waiver !== void 0);
+function dispatchableGates(run) {
+  if (!gatesOn(run)) return [];
+  const active = new Set(activeGateRuns(run).filter((entry) => entry.taskId !== null).map((entry) => entry.taskId));
+  return pendingGates(run).filter((task) => !active.has(task.id));
+}
+var qualityBlocksFinish = (run) => gatesOn(run) && (pendingGates(run).length > 0 || run.quality.status === "needs-human" || // B1: a queued/running gate run means a verdict is still being formed.
+activeGateRuns(run).length > 0 || // B1: unsatisfied required run-level gates block the delivery.
+runLevelGateResults(run).some((entry) => entry.gate.required && !runLevelSatisfied(entry)));
 function traceQuality(before, after) {
   const events = [];
   const prev = before?.quality;
@@ -498,8 +521,14 @@ function normalizeQuality(quality) {
       const severity = finding.severity === "blocker" || finding.severity === "high" || finding.severity === "medium" || finding.severity === "low" ? finding.severity : "low";
       return { ...finding, severity, problem: typeof finding.problem === "string" ? finding.problem : String(finding.message ?? ""), resolved: finding.resolved === true };
     });
+    const seq = typeof record.seq === "number" && Number.isFinite(record.seq) ? record.seq : 0;
     return {
       ...record,
+      seq,
+      id: typeof record.id === "string" && record.id ? record.id : `G${seq}`,
+      taskId: record.taskId === null || typeof record.taskId === "string" ? record.taskId : null,
+      taskRevision: typeof record.taskRevision === "number" && Number.isFinite(record.taskRevision) ? record.taskRevision : 0,
+      state: GATE_STATES.includes(record.state) ? record.state : "invalid",
       kind: kindOf(record.gateId),
       digest: typeof record.digest === "string" ? record.digest : "",
       summary: typeof record.summary === "string" ? record.summary : "",
@@ -535,8 +564,8 @@ function normalizeQuality(quality) {
     evidence,
     repairs,
     budget: {
-      max: typeof budget.max === "number" ? budget.max : MAX_REPAIRS,
-      used: typeof budget.used === "number" ? budget.used : 0
+      max: typeof budget.max === "number" && Number.isFinite(budget.max) && budget.max >= 0 ? budget.max : MAX_REPAIRS,
+      used: typeof budget.used === "number" && Number.isFinite(budget.used) && budget.used >= 0 ? budget.used : 0
     },
     status: base.status === "off" || base.status === "needs-human" || base.status === "passed" ? base.status : "active"
   };
@@ -709,10 +738,6 @@ function nextStep(run) {
   if (run.mode === "team") {
     const assignments = dispatchPlan(run);
     if (assignments.length) return { kind: "dispatch", assignments };
-    if (gatesOn(run)) {
-      const gated = pendingGates(run);
-      if (gated.length && !activeGateRuns(run).length) return { kind: "gates", taskIds: gated.map((task) => task.id) };
-    }
     const verdicts = undeliveredVerdicts(run);
     const idleOwners = verdicts.filter((task) => memberOf(run, task.owner)?.state === "done").map((task) => task.id);
     if (idleOwners.length) return { kind: "verdicts", taskIds: idleOwners };
@@ -726,6 +751,10 @@ function nextStep(run) {
   }
   if (tell) return tell;
   if (!roundComplete(run)) return { kind: "none" };
+  if (gatesOn(run)) {
+    const gated = dispatchableGates(run);
+    if (gated.length) return { kind: "gates", taskIds: gated.map((task) => task.id) };
+  }
   if (run.mode === "team" && run.round < run.rounds && run.members.some((member) => member.state === "done") && !openTasks(run).length) return { kind: "next-round", round: run.round + 1 };
   if (run.notifiedRound >= run.round) return { kind: "none" };
   if (!run.members.some((member) => !member.collected)) return { kind: "none" };

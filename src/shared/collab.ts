@@ -2,10 +2,9 @@
 // mode, the shared board. Pure functions only, so the daemon handlers and the tests share them.
 import type { RunEvent } from "./flow";
 import {
-  activeGateRuns,
+  dispatchableGates,
   gatesOn,
   normalizeQuality,
-  pendingGates,
   qualityBlocksFinish,
   type RunQuality,
   type TaskVerification,
@@ -452,12 +451,6 @@ export function nextStep(run: Run): NextStep {
   if (run.mode === "team") {
     const assignments = dispatchPlan(run);
     if (assignments.length) return { kind: "dispatch", assignments };
-    if (gatesOn(run)) {
-      // §3.5/§5.1 S1-a: while gates are pending the run can't advance — return the
-      // gates step once (no duplicates while a gate run is queued or running).
-      const gated = pendingGates(run);
-      if (gated.length && !activeGateRuns(run).length) return { kind: "gates", taskIds: gated.map((task) => task.id) };
-    }
     const verdicts = undeliveredVerdicts(run);
     const idleOwners = verdicts.filter((task) => memberOf(run, task.owner!)?.state === "done").map((task) => task.id);
     if (idleOwners.length) return { kind: "verdicts", taskIds: idleOwners };
@@ -472,6 +465,14 @@ export function nextStep(run: Run): NextStep {
   }
   if (tell) return tell;
   if (!roundComplete(run)) return { kind: "none" };
+  if (gatesOn(run)) {
+    // §3.5/§5.1 S1-a/H1: gates run after dispatch/verdicts/plans/remind/tell and
+    // before the round can end or the lead is notified — in team AND delegation
+    // runs. The step repeats only for tasks whose gate runs have all settled
+    // (no duplicates while a gate run is queued or running).
+    const gated = dispatchableGates(run);
+    if (gated.length) return { kind: "gates", taskIds: gated.map((task) => task.id) };
+  }
   // The next (review) round starts once the round's work is done: an open task goes to the lead instead.
   if (run.mode === "team" && run.round < run.rounds && run.members.some((member) => member.state === "done") && !openTasks(run).length) return { kind: "next-round", round: run.round + 1 };
   if (run.notifiedRound >= run.round) return { kind: "none" };
