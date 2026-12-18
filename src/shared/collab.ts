@@ -465,13 +465,16 @@ export function nextStep(run: Run): NextStep {
   }
   if (tell) return tell;
   if (!roundComplete(run)) return { kind: "none" };
-  if (gatesOn(run)) {
-    // §3.5/§5.1 S1-a/H1: gates run after dispatch/verdicts/plans/remind/tell and
-    // before the round can end or the lead is notified — in team AND delegation
-    // runs. The step repeats only for tasks whose gate runs have all settled
-    // (no duplicates while a gate run is queued or running).
+  if (gatesOn(run) && qualityBlocksFinish(run)) {
+    // §3.5/§5.1 S1-a/H1 + QA round 3 B2 (PM ruling): gates run after
+    // dispatch/verdicts/plans/remind/tell and before the round can end or the
+    // lead is notified — in team AND delegation runs. While finish stays
+    // blocked: tasks with a dispatchable task gate get a gates step; a run
+    // blocked with nothing dispatchable is `none` (the run-level gate
+    // executor itself is S2 — quality.status names what the run waits on).
     const gated = dispatchableGates(run);
     if (gated.length) return { kind: "gates", taskIds: gated.map((task) => task.id) };
+    return { kind: "none" };
   }
   // The next (review) round starts once the round's work is done: an open task goes to the lead instead.
   if (run.mode === "team" && run.round < run.rounds && run.members.some((member) => member.state === "done") && !openTasks(run).length) return { kind: "next-round", round: run.round + 1 };

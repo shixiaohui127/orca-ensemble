@@ -5,7 +5,7 @@ import { logEvents, traceRun } from "../src/shared/flow";
 import {
   activeGateRuns, applyGateResult, auditDelivery, byArrival, classifyPath, covers, dispatchableGates, forbiddenOf, gateApplies, gatesOn,
   MAX_REPAIRS, MAX_TIMEOUT_MS, matchPath, maxRepairsOf, normalizeQuality, pendingGates, pickReviewer, qualityBlocksFinish,
-  requestRepair, resolveGates, scopeOf, staleRuns, traceQuality, verificationOf,
+  requestRepair, resolveGates, scopeOf, staleRuns, traceQuality, verificationOf, qualityStatus,
   type GateResultInput, type GateRun, type GateSpec, type RunQuality, type TaskVerification,
 } from "../src/shared/quality";
 
@@ -105,9 +105,9 @@ const reviewed = (run: Run, paths: string[], over: Partial<GateRun> = {}): Run =
 describe("resolveGates", () => {
   it("merges the team's gates, the brief's acceptance lines, and the lead's additions, deduped by id", () => {
     const gates = resolveGates(
-      { gates: [TYPECHECK, { ...TYPECHECK, command: "other" }, TEST] },
+      { gates: [TYPECHECK, TYPECHECK, TEST] },
       brief,
-      [{ id: "typecheck", kind: "command", command: "echo lead", title: "Typecheck", required: true, source: "lead" }, { id: "lint", kind: "command", command: "npm run lint", title: "Lint", required: false, source: "lead" }],
+      [{ id: "typecheck", kind: "command", command: "npm run -s typecheck", title: "Typecheck", required: true, source: "lead" }, { id: "lint", kind: "command", command: "npm run lint", title: "Lint", required: false, source: "lead" }],
     );
     expect(gates.map((gate) => gate.id)).toEqual(["typecheck", "test", "acceptance:1", "acceptance:2", "lint"]);
     expect(gates[0]?.kind === "command" && gates[0].command).toBe("npm run -s typecheck");
@@ -414,7 +414,9 @@ describe("applyGateResult fences, dedupes, and recomputes verification", () => {
     expect(auditDelivery(infra, at(2)).verdict).toBe("needs-human");
     const budgetUntouched = { ...infra.quality!, budget: { max: 1, used: 0 } };
     const retry = applyGateResult({ ...infra, quality: budgetUntouched }, result({ state: "passed", seq: 2, summary: "clean" }), at(3)).run;
-    expect(retry.quality?.status).toBe("active");
+    // B1: T1 is verified again, but the brief's required acceptances still
+    // have no results — the run stays blocked at run level (awaiting-run-gates).
+    expect(retry.quality?.status).toBe("awaiting-run-gates");
     expect(retry.tasks.find((entry) => entry.id === "T1")?.verification?.state).toBe("passed");
   });
 
@@ -765,7 +767,9 @@ describe("runFinished and nextStep honor pending quality (M3, §5.1 S1-a)", () =
   it("does not repeat the gates step while a gate run is queued or running (M5)", () => {
     const run = gated(allDone(), { runs: [record({ id: "G8", seq: 8, state: "running", finishedAt: undefined })] });
     expect(activeGateRuns(run)).toHaveLength(1);
-    expect(nextStep(run)).toEqual({ kind: "next-round", round: 2 });
+    // B2 (QA round 3, PM ruling): the run is blocked and nothing is dispatchable —
+    // it waits (the run-level gate executor is S2) instead of ending the round.
+    expect(nextStep(run)).toEqual({ kind: "none" });
   });
 
   it("schedules gates per task: a task with a running gate run waits while others proceed (M3)", () => {
@@ -1005,5 +1009,171 @@ describe("normalize keeps old runs and old quality shapes working (L2, H4)", () 
     expect(normalized.runs[0]).toMatchObject({ id: "G0", seq: 0, taskId: null, taskRevision: 0, state: "invalid" });
     expect(normalized.runs[1]).toMatchObject({ id: "G7", seq: 7, taskId: null, taskRevision: 0, state: "invalid" });
     expect(normalized.budget).toEqual({ max: MAX_REPAIRS, used: 0 });
+  });
+});
+
+describe("round 3 QA: finish and scheduling stay fail-closed (B1/B2/B3)", () => {
+  const RUNGATE: GateSpec = { id: "smoke", kind: "command", command: "npm run smoke", title: "Smoke", required: true, source: "lead" };
+  const verified = () => ({ ...clean(gated(allDone())), round: 2 });
+  const addGate = (run: Run, gate: GateSpec): Run => ({ ...run, quality: { ...run.quality!, gates: [...run.quality!.gates, gate] } });
+  const withoutAcceptance = (run: Run): Run => ({
+    ...run,
+    quality: { ...run.quality!, runs: run.quality!.runs.filter((entry) => !entry.gateId.startsWith("acceptance:")) },
+  });
+
+  // B1 (QA probe 1): a required acceptance gate with no valid result must keep
+  // the run open and the scheduler quiet.
+  it("blocks the finish while a required acceptance gate has no valid result", () => {
+    const run = withoutAcceptance(verified());
+    expect(qualityBlocksFinish(run)).toBe(true);
+    expect(runFinished(run)).toBe(false);
+    expect(nextStep(run)).toEqual({ kind: "none" }); // not notify-lead, not next-round
+    expect(auditDelivery(run, at(9)).verdict).toBe("fail");
+  });
+
+  // B1 (QA probe 4): an acceptance passes only together with a valid latest
+  // result of the command gate it is bound to — the pair, never either alone.
+  it("judges an acceptance together with the latest result of its bound command gate", () => {
+    // The bound command gate is optional, so the run-level required sweep does
+    // not fire and the pair check below is what blocks — isolated, not doubled.
+    const gates = resolveGates({ gates: [{ ...RUNGATE, required: false }] }, brief); // [smoke, acceptance:1, acceptance:2]
+    // Keep the two task-gate records the fixture's verifications cite, drop the
+    // old acceptance records, and let each variant bring its own gate results.
+    const taskRuns = verified().quality!.runs.filter((entry) => entry.gateId === "typecheck" || entry.gateId === "test");
+    const withRuns = (extra: GateRun[]): Run => ({ ...verified(), quality: { ...verified().quality!, gates, runs: [...taskRuns, ...extra] } });
+    const acceptances = [
+      record({ id: "G7", seq: 7, gateId: "acceptance:1", kind: "acceptance", taskId: null, summary: "ok" }),
+      record({ id: "G8", seq: 8, gateId: "acceptance:2", kind: "acceptance", taskId: null, summary: "ok" }),
+    ];
+    expect(qualityBlocksFinish(withRuns([]))).toBe(true);
+    const unbacked = withRuns(acceptances);
+    expect(qualityBlocksFinish(unbacked)).toBe(true);
+    expect(runFinished(unbacked)).toBe(false);
+    expect(nextStep(unbacked)).toEqual({ kind: "none" });
+    const failed = withRuns([record({ id: "G9", seq: 9, gateId: "smoke", taskId: null, state: "failed", summary: "nope" }), ...acceptances]);
+    expect(qualityBlocksFinish(failed)).toBe(true);
+    expect(runFinished(failed)).toBe(false);
+    const ok = withRuns([record({ id: "G9", seq: 9, gateId: "smoke", taskId: null, summary: "ok" }), ...acceptances]);
+    expect(qualityBlocksFinish(ok)).toBe(false);
+    expect(runFinished(ok)).toBe(true);
+  });
+
+  it("escalates an acceptance infra-error to needs-human and keeps the run open", () => {
+    const run = applyGateResult(verified(), { gateId: "acceptance:1", taskId: null, taskRevision: 0, state: "infra-error", summary: "runner down" }, at(1)).run;
+    expect(run.quality!.status).toBe("needs-human");
+    expect(qualityBlocksFinish(run)).toBe(true);
+    expect(runFinished(run)).toBe(false);
+    expect(nextStep(run)).toEqual({ kind: "none" });
+  });
+
+  // Self-adversarial matrix (QA round 3): acceptance stale × no dispatch ×
+  // team/delegation, acceptance failed × dispatchable, run-level stale.
+  it("acceptance stale blocks finish and scheduling in team and delegation runs", () => {
+    const staleAcceptances = verified().quality!.runs.map((entry) => (entry.gateId.startsWith("acceptance:") ? { ...entry, state: "stale" as const } : entry));
+    const team: Run = { ...verified(), quality: { ...verified().quality!, runs: staleAcceptances } };
+    expect(qualityBlocksFinish(team)).toBe(true);
+    expect(runFinished(team)).toBe(false);
+    expect(nextStep(team)).toEqual({ kind: "none" }); // not notify-lead, not next-round
+    expect(qualityStatus(team)).toBe("awaiting-run-gates");
+    const delegation = withoutAcceptance(clean(gated(delegated())));
+    const delegationStale: Run = {
+      ...delegation,
+      quality: { ...delegation.quality!, runs: [...delegation.quality!.runs, record({ id: "G9", seq: 9, gateId: "acceptance:1", kind: "acceptance", taskId: null, state: "stale" })] },
+    };
+    expect(qualityBlocksFinish(delegationStale)).toBe(true);
+    expect(runFinished(delegationStale)).toBe(false);
+    expect(nextStep(delegationStale)).toEqual({ kind: "none" });
+  });
+
+  it("acceptance failed still dispatches a pending task, then blocks (matrix)", () => {
+    const docs: GateSpec = { id: "docs", kind: "command", command: "txt", title: "Docs", required: true, applies: { files: ["docs/"] }, source: "team" };
+    const run = applyGateResult(addGate(verified(), docs), { gateId: "acceptance:1", taskId: null, taskRevision: 0, state: "failed", summary: "nope" }, at(1)).run;
+    expect(qualityBlocksFinish(run)).toBe(true);
+    expect(runFinished(run)).toBe(false);
+    expect(nextStep(run)).toEqual({ kind: "gates", taskIds: ["T2"] });
+    expect(nextStep(run).kind).not.toBe("notify-lead");
+  });
+
+  it("a run-level gate record in state stale blocks like a missing one (matrix)", () => {
+    const run: Run = { ...addGate(verified(), RUNGATE), quality: { ...addGate(verified(), RUNGATE).quality!, runs: [...addGate(verified(), RUNGATE).quality!.runs, record({ id: "G9", seq: 9, gateId: "smoke", taskId: null, state: "stale" })] } };
+    expect(qualityBlocksFinish(run)).toBe(true);
+    expect(runFinished(run)).toBe(false);
+    expect(nextStep(run)).toEqual({ kind: "none" });
+    expect(qualityStatus(run)).toBe("awaiting-run-gates");
+  });
+
+  it("blocks on a waived acceptance that carries no waiver, and flags the protocol breach", () => {
+    const run = verified();
+    const bare = {
+      ...run,
+      quality: { ...run.quality!, runs: run.quality!.runs.map((entry) => (entry.id === "G3" ? { ...entry, state: "waived" as const, waiver: undefined } : entry)) },
+    };
+    expect(qualityBlocksFinish(bare)).toBe(true);
+    expect(runFinished(bare)).toBe(false);
+    expect(nextStep(bare)).toEqual({ kind: "none" });
+    const probed = applyGateResult(bare, result({ summary: "recheck" }), at(1)).run;
+    expect(probed.quality!.status).toBe("needs-human");
+  });
+
+  // B2 (QA probe 2): blocked with nothing dispatchable waits — status names
+  // the gate kind it waits on so the S2 run-level executor has its basis.
+  it("waits on run-level gates: missing and queued both return none", () => {
+    const missing = addGate(verified(), RUNGATE);
+    expect(qualityBlocksFinish(missing)).toBe(true);
+    expect(runFinished(missing)).toBe(false);
+    expect(nextStep(missing)).toEqual({ kind: "none" }); // not notify-lead
+    const probed = applyGateResult(missing, result({ summary: "recheck" }), at(1)).run;
+    expect(probed.quality!.status).toBe("awaiting-run-gates");
+    const queued: Run = { ...missing, quality: { ...missing.quality!, runs: [...missing.quality!.runs, record({ id: "G9", seq: 9, gateId: "smoke", taskId: null, state: "queued" })] } };
+    expect(qualityStatus(queued)).toBe("awaiting-run-gates");
+    expect(nextStep(queued)).toEqual({ kind: "none" });
+    expect(runFinished(queued)).toBe(false);
+  });
+
+  it("waits on active task gates instead of starting the next round", () => {
+    const run: Run = { ...verified(), quality: { ...verified().quality!, runs: [...verified().quality!.runs, record({ id: "G8", seq: 8, gateId: "typecheck", state: "running" })] } };
+    expect(qualityStatus(run)).toBe("awaiting-task-gates");
+    expect(nextStep(run)).toEqual({ kind: "none" }); // not next-round
+    expect(runFinished(run)).toBe(false);
+  });
+
+  it("still dispatches other pending tasks while one gate run is active (M3 unchanged)", () => {
+    const docs: GateSpec = { id: "docs", kind: "command", command: "txt", title: "Docs", required: true, applies: { files: ["docs/"] }, source: "team" };
+    const base = addGate(verified(), docs);
+    const run: Run = { ...base, quality: { ...base.quality!, runs: [...base.quality!.runs, record({ id: "G8", seq: 8, gateId: "typecheck", state: "running" })] } };
+    expect(run.quality!.status).toBe("active");
+    expect(nextStep(run)).toEqual({ kind: "gates", taskIds: ["T2"] });
+  });
+
+  it("delegation runs wait the same way", () => {
+    const noAcceptance = withoutAcceptance(clean(gated(delegated())));
+    expect(runFinished(noAcceptance)).toBe(false);
+    expect(nextStep(noAcceptance)).toEqual({ kind: "none" });
+    const blocked = addGate(noAcceptance, RUNGATE);
+    expect(qualityBlocksFinish(blocked)).toBe(true);
+    expect(nextStep(blocked)).toEqual({ kind: "none" });
+  });
+
+  it("never lets a gate id collision silently drop a required acceptance (B3)", () => {
+    // An explicit acceptance and a command sharing one id conflict — that throws.
+    expect(() => resolveGates({ gates: [
+      { id: "acc", kind: "acceptance", title: "a", commandGateId: "c1", required: true, source: "team" },
+      { id: "acc", kind: "command", command: "x", title: "Sneaky", required: true, source: "team" },
+      { id: "c1", kind: "command", command: "x", title: "C1", required: true, source: "team" },
+    ] }, null)).toThrow(/conflicting/);
+    // Two commands with one id conflict; an exact duplicate dedupes silently.
+    expect(() => resolveGates({ gates: [TYPECHECK, { ...TYPECHECK, command: "other" }] }, null)).toThrow(/conflicting/);
+    expect(resolveGates({ gates: [TYPECHECK, { ...TYPECHECK }] }, null).map((gate) => gate.id)).toEqual(["typecheck"]);
+    // Two acceptances with one id but different bindings conflict.
+    expect(() => resolveGates({ gates: [
+      { id: "acc", kind: "acceptance", title: "a", commandGateId: "c1", required: true, source: "team" },
+      { id: "acc", kind: "acceptance", title: "b", commandGateId: "c2", required: true, source: "team" },
+      { id: "c1", kind: "command", command: "x", title: "C1", required: true, source: "team" },
+      { id: "c2", kind: "command", command: "y", title: "C2", required: true, source: "team" },
+    ] }, null)).toThrow(/conflicting/);
+    // The brief's auto ids skip ids the team already took.
+    const gates = resolveGates({ gates: [{ id: "acceptance:1", kind: "command", command: "npm test", title: "T", required: true, source: "team" }] }, brief);
+    expect(gates.map((gate) => gate.id)).toEqual(["acceptance:1", "acceptance:2", "acceptance:3"]);
+    expect(gates.filter((gate) => gate.kind === "acceptance")).toHaveLength(2);
   });
 });

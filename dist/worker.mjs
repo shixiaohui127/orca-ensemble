@@ -458,7 +458,20 @@ function runLevelGateResults(run) {
   const nullRecords = run.quality.runs.filter((entry) => entry.taskId === null);
   return run.quality.gates.filter((gate) => gate.kind !== "acceptance" && gate.applies === void 0).map((gate) => ({ gate, record: latestRun(nullRecords, gate.id) }));
 }
-var runLevelSatisfied = (entry) => entry.record !== void 0 && isTerminal(entry.record) && (entry.record.state === "passed" || entry.record.state === "waived" && entry.record.waiver !== void 0);
+var gateResultSatisfied = (record) => record !== void 0 && isTerminal(record) && (record.state === "passed" || record.state === "waived" && record.waiver !== void 0);
+var runLevelSatisfied = (entry) => gateResultSatisfied(entry.record);
+function runAcceptanceResults(run) {
+  if (!gatesOn(run)) return [];
+  return run.quality.gates.filter((gate) => gate.kind === "acceptance").map((gate) => {
+    const boundSpec = gate.commandGateId ? run.quality.gates.find((entry) => entry.id === gate.commandGateId && entry.kind === "command") : void 0;
+    return {
+      gate,
+      record: latestRun(run.quality.runs, gate.id),
+      boundSpec,
+      bound: boundSpec ? latestRun(run.quality.runs, boundSpec.id) : void 0
+    };
+  });
+}
 function dispatchableGates(run) {
   if (!gatesOn(run)) return [];
   const active = new Set(activeGateRuns(run).filter((entry) => entry.taskId !== null).map((entry) => entry.taskId));
@@ -466,7 +479,9 @@ function dispatchableGates(run) {
 }
 var qualityBlocksFinish = (run) => gatesOn(run) && (pendingGates(run).length > 0 || run.quality.status === "needs-human" || // B1: a queued/running gate run means a verdict is still being formed.
 activeGateRuns(run).length > 0 || // B1: unsatisfied required run-level gates block the delivery.
-runLevelGateResults(run).some((entry) => entry.gate.required && !runLevelSatisfied(entry)));
+runLevelGateResults(run).some((entry) => entry.gate.required && !runLevelSatisfied(entry)) || // B1 (QA round 3): a required acceptance blocks until its own latest
+// record and its bound command gate's latest record are both valid.
+runAcceptanceResults(run).some((entry) => entry.gate.required && !(gateResultSatisfied(entry.record) && gateResultSatisfied(entry.bound))));
 function traceQuality(before, after) {
   const events = [];
   const prev = before?.quality;
@@ -501,7 +516,7 @@ function traceQuality(before, after) {
   }
   if (quality.status === "needs-human" && prev && prev.status !== "needs-human") {
     events.push({ component: "gates", action: "attention", direction: "out", from: "plugin", to: [], subject: "quality", note: "needs-human" });
-  } else if (quality.status === "active" && prev?.status === "needs-human") {
+  } else if ((quality.status === "active" || quality.status === "awaiting-task-gates" || quality.status === "awaiting-run-gates") && prev?.status === "needs-human") {
     events.push({ component: "gates", action: "resume", direction: "out", from: "plugin", to: [], subject: "quality", note: "back to active" });
   }
   return events;
@@ -567,7 +582,7 @@ function normalizeQuality(quality) {
       max: typeof budget.max === "number" && Number.isFinite(budget.max) && budget.max >= 0 ? budget.max : MAX_REPAIRS,
       used: typeof budget.used === "number" && Number.isFinite(budget.used) && budget.used >= 0 ? budget.used : 0
     },
-    status: base.status === "off" || base.status === "needs-human" || base.status === "passed" ? base.status : "active"
+    status: base.status === "off" || base.status === "needs-human" || base.status === "passed" || base.status === "awaiting-task-gates" || base.status === "awaiting-run-gates" ? base.status : "active"
   };
 }
 
@@ -751,9 +766,10 @@ function nextStep(run) {
   }
   if (tell) return tell;
   if (!roundComplete(run)) return { kind: "none" };
-  if (gatesOn(run)) {
+  if (gatesOn(run) && qualityBlocksFinish(run)) {
     const gated = dispatchableGates(run);
     if (gated.length) return { kind: "gates", taskIds: gated.map((task) => task.id) };
+    return { kind: "none" };
   }
   if (run.mode === "team" && run.round < run.rounds && run.members.some((member) => member.state === "done") && !openTasks(run).length) return { kind: "next-round", round: run.round + 1 };
   if (run.notifiedRound >= run.round) return { kind: "none" };

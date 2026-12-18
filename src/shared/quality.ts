@@ -117,7 +117,10 @@ export interface TaskVerification {
   at?: string;
 }
 
-export type QualityStatus = "off" | "active" | "needs-human" | "passed";
+// "awaiting-task-gates" / "awaiting-run-gates" (QA round 3, B2 PM ruling):
+// the run is blocked with nothing dispatchable and quality names which gate
+// kind it waits on, so the S2 run-level gate executor knows when to act.
+export type QualityStatus = "off" | "active" | "needs-human" | "passed" | "awaiting-task-gates" | "awaiting-run-gates";
 
 export interface RepairBudget {
   max: number;
@@ -331,8 +334,20 @@ export function resolveGates(
   );
   const add = (input: GateSpec): void => {
     if (!input?.id || !input.kind) return;
-    if (gates.some((gate) => gate.id === input.id)) return;
     if (input.kind === "command" && !input.command) return;
+    // B3 (QA round 3): an id may only be reused by an identical declaration —
+    // first-in-wins would silently drop a required gate, so conflicts throw.
+    const existing = gates.find((gate) => gate.id === input.id);
+    if (existing) {
+      const same =
+        existing.kind === input.kind &&
+        (input.kind !== "command" || existing.command === input.command) &&
+        (input.kind !== "acceptance" || existing.commandGateId === input.commandGateId);
+      if (!same) {
+        throw new Error(`resolveGates: gate id "${input.id}" is declared twice with conflicting definitions (${existing.kind} vs ${input.kind})`);
+      }
+      return;
+    }
     if (input.kind === "acceptance" && !knownCommands.has(input.commandGateId ?? "")) {
       throw new Error(`resolveGates: acceptance gate "${input.id}" is bound to "${input.commandGateId ?? ""}", which is not a command gate of this run`);
     }
@@ -360,7 +375,11 @@ export function resolveGates(
     throw new Error(`resolveGates: brief declares ${lineGates.length} acceptance criterion/criteria but the run has no command gate to verify them`);
   }
   for (const gate of lineGates) {
-    add({ ...gate, commandGateId: firstCommand!.id });
+    // B3 (QA round 3): auto ids skip ids the team or the lead already
+    // declared, so a brief acceptance can never be swallowed by a collision.
+    let slot = Number(gate.id.slice("acceptance:".length)) || 1;
+    while (gates.some((entry) => entry.id === `acceptance:${slot}`)) slot += 1;
+    add({ ...gate, id: `acceptance:${slot}`, commandGateId: firstCommand!.id });
   }
   for (const gate of proposed) {
     add(gate);
@@ -541,10 +560,34 @@ export function runLevelGateResults(run: Run): { gate: GateSpec; record: GateRun
     .map((gate) => ({ gate, record: latestRun(nullRecords, gate.id) }));
 }
 
-const runLevelSatisfied = (entry: { gate: GateSpec; record: GateRun | undefined }): boolean =>
-  entry.record !== undefined &&
-  isTerminal(entry.record) &&
-  (entry.record.state === "passed" || (entry.record.state === "waived" && entry.record.waiver !== undefined));
+const gateResultSatisfied = (record: GateRun | undefined): boolean =>
+  record !== undefined &&
+  isTerminal(record) &&
+  (record.state === "passed" || (record.state === "waived" && record.waiver !== undefined));
+
+const runLevelSatisfied = (entry: { record: GateRun | undefined }): boolean => gateResultSatisfied(entry.record);
+
+/**
+ * B1 (QA round 3): every acceptance gate with its own latest record and the
+ * latest record of the command gate it is bound to. An acceptance counts only
+ * when BOTH are valid — the pair, never either alone (mirrors the audit).
+ */
+function runAcceptanceResults(run: Run): { gate: GateSpec; record: GateRun | undefined; boundSpec: GateSpec | undefined; bound: GateRun | undefined }[] {
+  if (!gatesOn(run)) return [];
+  return run.quality!.gates
+    .filter((gate) => gate.kind === "acceptance")
+    .map((gate) => {
+      const boundSpec = gate.commandGateId
+        ? run.quality!.gates.find((entry) => entry.id === gate.commandGateId && entry.kind === "command")
+        : undefined;
+      return {
+        gate,
+        record: latestRun(run.quality!.runs, gate.id),
+        boundSpec,
+        bound: boundSpec ? latestRun(run.quality!.runs, boundSpec.id) : undefined,
+      };
+    });
+}
 
 /**
  * Tasks whose gates may be dispatched now: pending, and with none of their
@@ -563,7 +606,10 @@ export const qualityBlocksFinish = (run: Run): boolean =>
     // B1: a queued/running gate run means a verdict is still being formed.
     activeGateRuns(run).length > 0 ||
     // B1: unsatisfied required run-level gates block the delivery.
-    runLevelGateResults(run).some((entry) => entry.gate.required && !runLevelSatisfied(entry)));
+    runLevelGateResults(run).some((entry) => entry.gate.required && !runLevelSatisfied(entry)) ||
+    // B1 (QA round 3): a required acceptance blocks until its own latest
+    // record and its bound command gate's latest record are both valid.
+    runAcceptanceResults(run).some((entry) => entry.gate.required && !(gateResultSatisfied(entry.record) && gateResultSatisfied(entry.bound))));
 
 /** Recompute and persist the display verification for one task from its records. */
 function recomputeVerification(run: Run, task: BoardTask, now: string): TaskVerification {
@@ -712,7 +758,6 @@ export function applyGateResult(run: Run, input: GateResultInput, now: string): 
 function statusFor(run: Run): Exclude<QualityStatus, "off"> {
   const quality = run.quality!;
   const pending = pendingGates(run);
-  if (pending.length === 0) return quality.status === "passed" ? "passed" : "active";
   for (const task of pending) {
     const fence = fenceOf(task);
     const records = quality.runs.filter((entry) => isTerminal(entry) && entry.taskId === task.id && atFence(entry, fence));
@@ -724,10 +769,41 @@ function statusFor(run: Run): Exclude<QualityStatus, "off"> {
       if (record?.state === "waived" && !record.waiver) return "needs-human";
     }
   }
+  // QA round 3: an infra error or a waiver-protocol breach on any required
+  // run-level gate or acceptance needs a human, like its task-level peers.
+  for (const entry of [...runLevelGateResults(run), ...runAcceptanceResults(run)]) {
+    if (!entry.gate.required) continue;
+    const pair = entry as { record: GateRun | undefined; bound?: GateRun | undefined };
+    const records: (GateRun | undefined)[] = pair.bound === undefined ? [pair.record] : [pair.record, pair.bound];
+    if (records.some((record) => record?.state === "infra-error")) return "needs-human";
+    if (records.some((record) => record?.state === "waived" && !record.waiver)) return "needs-human";
+  }
+  // B2 (QA round 3, PM ruling): while blocked with nothing dispatchable, the
+  // status names what the run waits on — the S2 run-level gate executor reads it.
+  if (pending.length === 0) {
+    if (activeGateRuns(run).length > 0) {
+      // A verdict is still being formed: the kind follows the active record's
+      // attribution (null taskId = run-level).
+      return activeGateRuns(run).some((entry) => entry.taskId === null) ? "awaiting-run-gates" : "awaiting-task-gates";
+    }
+    const blocked =
+      runLevelGateResults(run).some((entry) => entry.gate.required && !runLevelSatisfied(entry)) ||
+      runAcceptanceResults(run).some((entry) => entry.gate.required && !(gateResultSatisfied(entry.record) && gateResultSatisfied(entry.bound)));
+    if (blocked) return "awaiting-run-gates";
+    return quality.status === "passed" ? "passed" : "active";
+  }
   // M1: the budget is only consumed by an actual repair; a task that is still
   // waiting for its first gate results must not look exhausted (or gated) here.
-  return quality.status === "passed" ? "passed" : "active";
+  if (dispatchableGates(run).length > 0) return quality.status === "passed" ? "passed" : "active";
+  return "awaiting-task-gates";
 }
+
+/**
+ * Pure status derive (QA round 3 B2): what the stored status would be for this
+ * run right now. lets the S2 run-level executor (and tests) read the wait kind
+ * without mutating anything.
+ */
+export const qualityStatus = (run: Run): QualityStatus => (gatesOn(run) ? statusFor(run) : "off");
 
 const needsHuman = (run: Run, now: string): Run => ({
   ...run,
@@ -1093,7 +1169,10 @@ export function traceQuality(before: Run | null, after: Run): NewEvent[] {
   }
   if (quality.status === "needs-human" && prev && prev.status !== "needs-human") {
     events.push({ component: "gates", action: "attention", direction: "out", from: "plugin", to: [], subject: "quality", note: "needs-human" });
-  } else if (quality.status === "active" && prev?.status === "needs-human") {
+  } else if (
+    (quality.status === "active" || quality.status === "awaiting-task-gates" || quality.status === "awaiting-run-gates") &&
+    prev?.status === "needs-human"
+  ) {
     events.push({ component: "gates", action: "resume", direction: "out", from: "plugin", to: [], subject: "quality", note: "back to active" });
   }
   return events;
@@ -1172,6 +1251,13 @@ export function normalizeQuality(quality: unknown): RunQuality {
       max: typeof budget.max === "number" && Number.isFinite(budget.max) && budget.max >= 0 ? budget.max : MAX_REPAIRS,
       used: typeof budget.used === "number" && Number.isFinite(budget.used) && budget.used >= 0 ? budget.used : 0,
     },
-    status: base.status === "off" || base.status === "needs-human" || base.status === "passed" ? base.status : "active",
+    status:
+      base.status === "off" ||
+      base.status === "needs-human" ||
+      base.status === "passed" ||
+      base.status === "awaiting-task-gates" ||
+      base.status === "awaiting-run-gates"
+        ? base.status
+        : "active",
   };
 }
