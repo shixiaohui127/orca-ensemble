@@ -975,8 +975,9 @@ describe("normalize keeps old runs and old quality shapes working (L2, H4)", () 
     };
     const normalized = normalizeQuality(legacy)!;
     expect(normalized.version).toBe(1);
-    // QA round 5: an unknown severity escalates to high — it must never leave the blocker/high violation set.
-    expect(normalized.runs[0]).toMatchObject({ by: "m2", kind: "command", digest: "", summary: "", findings: [{ severity: "high", problem: "nit", resolved: false }] });
+    // QA round 6 (②): an unknown severity no longer escalates — the RECORD
+    // becomes invalid (fail-closed) and the raw severity is kept as diagnostics.
+    expect(normalized.runs[0]).toMatchObject({ state: "invalid", by: "m2", kind: "command", digest: "", summary: "", findings: [{ severity: "info", problem: "nit", resolved: false }] });
     expect(normalized.evidence[0]).toMatchObject({ kind: "gate-output", capturedBy: "plugin", capturedAt: T0 });
     expect(normalized.repairs[0]?.cause).toEqual({ gateRunId: "G1", findingIds: [] });
     expect(normalizeQuality(normalized)).toEqual(normalized);
@@ -1363,7 +1364,8 @@ describe("round 5 QA: waiver shape, derived status, semantic compares", () => {
       expect(bad.verdict).toBe("fail");
       expect(bad.gaps.join("\n")).toContain("E9 is malformed");
     }
-    // An unknown finding severity escalates to high (fail-closed), never downgrades to low.
+    // QA round 6 (②): an unknown severity no longer escalates — the RECORD
+    // becomes invalid (fail-closed, both paths) and raw severities are kept.
     const quality = normalizeQuality({
       gates: [TYPECHECK],
       runs: [record({ id: "G1", gateId: "typecheck", taskId: "T1", state: "failed", findings: [
@@ -1372,12 +1374,122 @@ describe("round 5 QA: waiver shape, derived status, semantic compares", () => {
         { id: "F3", severity: "medium", problem: "ok", resolved: true },
       ] as unknown as GateRun["findings"] })],
     })!;
-    expect(quality.runs[0]!.findings.map((finding) => finding.severity)).toEqual(["high", "high", "medium"]);
-    // Junk GateSpec fields normalize: junk applies widens (applies to all), NaN timeout falls to the default.
-    const gates = resolveGates({ gates: [{ id: "wide", kind: "command", command: "x", title: "Wide", required: "yes", applies: { files: null }, timeoutMs: NaN, source: "team" } as unknown as GateSpec] }, null);
-    expect(gates[0]).toMatchObject({ required: true, applies: undefined, timeoutMs: DEFAULT_TIMEOUT_MS });
-    const docsTask = plain(true).tasks.find((task) => task.files.includes("docs/guide.md"))!;
-    // A junk applies widens to RUN-LEVEL (stricter: blocks finish until satisfied), never silently disappears.
-    expect(gateApplies(gates[0]!, docsTask)).toBe(false);
+    expect(quality.runs[0]!.state).toBe("invalid");
+    expect(quality.runs[0]!.findings.map((finding) => finding.severity)).toEqual(["fatal", undefined, "medium"]);
+    // Junk GateSpec fields normalize (required/timeout), but junk APPLIES is a
+    // declaration error in resolveGates — no more silent widening to run level.
+    const gates = resolveGates({ gates: [{ id: "wide", kind: "command", command: "x", title: "Wide", required: "yes", timeoutMs: NaN, source: "team" } as unknown as GateSpec] }, null);
+    expect(gates[0]).toMatchObject({ required: true, timeoutMs: DEFAULT_TIMEOUT_MS });
+    expect(() => resolveGates({ gates: [{ id: "wide", kind: "command", command: "x", title: "Wide", required: true, applies: { files: null }, source: "team" } as unknown as GateSpec] }, null)).toThrow(/malformed applies/);
+  });
+});
+
+describe("round 6 QA: one delivery predicate, junk severity/applies", () => {
+  // QA's round-6 probe, turned into a permanent invariant test: every gated
+  // state combination must satisfy runFinished=true ⇔ audit=pass, and an
+  // unfinished run must never notify the lead. Run this FIRST every round.
+  const SCAN_STATES = ["passed", "waived-valid", "waived-null", "waived-false", "waived-empty", "waived-junk", "failed", "invalid", "infra-error", "missing"] as const;
+  const SCAN_SEVERITIES = ["none", "blocker", "high", "medium", "low", "junk"] as const;
+  const pairOk = (state: (typeof SCAN_STATES)[number]) => state === "passed" || state === "waived-valid";
+  const severityBlocks = (severity: (typeof SCAN_SEVERITIES)[number]) => severity === "blocker" || severity === "high" || severity === "junk";
+  const SMOKE_CMD: GateSpec = { id: "smoke", kind: "command", command: "npm run -s smoke", title: "Smoke", required: true, source: "team" };
+  const SMOKE_ACC: GateSpec = { id: "smoke-acc", kind: "acceptance", commandGateId: "smoke", title: "Smoke passes", required: true, source: "lead" };
+
+  const scanRun = (mode: "team" | "delegation", accState: (typeof SCAN_STATES)[number], boundState: (typeof SCAN_STATES)[number], severity: (typeof SCAN_SEVERITIES)[number]): Run => {
+    const plain = mode === "team" ? { ...allDone(), round: 2 } : delegated();
+    const run = clean(gated(plain, {}, [TYPECHECK, TEST, SMOKE_CMD]));
+    const runs: GateRun[] = run.quality!.runs.map((entry) =>
+      severity !== "none" && entry.gateId === "typecheck"
+        ? { ...entry, findings: [{ id: "F1", severity: severity === "junk" ? "fatal" : severity, problem: "scan finding", resolved: false } as unknown as GateRun["findings"][number]] }
+        : entry,
+    );
+    const waiverOf = (state: (typeof SCAN_STATES)[number]): GateRun["waiver"] | false => {
+      if (state === "waived-valid") return { by: "user", reason: "signed off by the lead", at: at(8) };
+      if (state === "waived-null") return null as unknown as GateRun["waiver"];
+      if (state === "waived-false") return false as unknown as GateRun["waiver"];
+      if (state === "waived-empty") return { by: "user", reason: "", at: at(8) };
+      if (state === "waived-junk") return { nope: true } as unknown as GateRun["waiver"];
+      return false;
+    };
+    const addPair = (gateId: string, state: (typeof SCAN_STATES)[number], id: string, seq: number, kind: "command" | "acceptance"): void => {
+      if (state === "missing") return;
+      const over: Partial<GateRun> = { id, seq, gateId, kind, taskId: null, state: (state.startsWith("waived-") ? "waived" : state) as GateRun["state"] };
+      const waiver = waiverOf(state);
+      if (waiver !== false) over.waiver = waiver;
+      runs.push(record(over));
+    };
+    addPair("smoke", boundState, "GS1", 10, "command");
+    addPair("smoke-acc", accState, "GS2", 11, "acceptance");
+    // The persisted path (what the plugin reads back from disk) is what QA probed.
+    const quality = normalizeQuality({ ...run.quality!, gates: [...run.quality!.gates, SMOKE_ACC], runs, status: "active" })!;
+    return { ...run, quality };
+  };
+
+  it("invariant scan: runFinished=true ⇔ audit=pass across the gated state space (1200 combos)", () => {
+    let combos = 0;
+    for (const mode of ["team", "delegation"] as const)
+      for (const accState of SCAN_STATES)
+        for (const boundState of SCAN_STATES)
+          for (const severity of SCAN_SEVERITIES) {
+            combos += 1;
+            const label = `${mode}/${accState}/${boundState}/${severity}`;
+            const run = scanRun(mode, accState, boundState, severity);
+            const finished = runFinished(run);
+            const audit = auditDelivery(run, at(9));
+            expect(finished, `${label} || gaps: ${finished ? "" : audit.gaps.join(" | ")}`).toBe(pairOk(accState) && pairOk(boundState) && !severityBlocks(severity));
+            expect(audit.verdict === "pass", label).toBe(finished);
+            expect(qualityBlocksFinish(run), label).toBe(audit.verdict !== "pass");
+            expect(nextStep(run).kind === "notify-lead", label).toBe(finished);
+            if (finished) expect(qualityStatus(run), label).not.toBe("needs-human");
+          }
+    expect(combos).toBe(1200);
+  });
+
+  it("an unresolved blocker/high finding blocks finish and fails the audit until resolved (①)", () => {
+    const base = { ...clean(gated(allDone())), round: 2 };
+    const withFinding = { ...base, quality: { ...base.quality!, runs: base.quality!.runs.map((entry) => (entry.id === "G1" ? { ...entry, findings: [{ id: "F1", severity: "high" as const, problem: "leak", resolved: false }] } : entry)) } };
+    expect(runFinished(withFinding)).toBe(false);
+    const audit = auditDelivery(withFinding, at(9));
+    expect(audit.verdict).toBe("fail");
+    expect(audit.gaps.join("\n")).toContain("1 unresolved blocker/high finding(s)");
+    const resolved = { ...withFinding, quality: { ...withFinding.quality!, runs: withFinding.quality!.runs.map((entry) => (entry.id === "G1" ? { ...entry, findings: entry.findings.map((finding) => ({ ...finding, resolved: true })) } : entry)) } };
+    expect(runFinished(resolved), `gaps: ${auditDelivery(resolved, at(9)).gaps.join(" | ")}`).toBe(true);
+    expect(auditDelivery(resolved, at(9)).verdict).toBe("pass");
+  });
+
+  it("junk severity on the live path makes the record invalid and blocks delivery (② live)", () => {
+    const run = clean(gated(allDone()));
+    const bad = applyGateResult(run, result({ state: "passed", summary: "looks fine", findings: [{ id: "F1", severity: "fatal", problem: "junk severity" }] as unknown as GateResultInput["findings"] }), at(5));
+    expect(bad.run.quality!.runs.find((entry) => entry.gateId === "typecheck" && entry.taskId === "T1" && entry.seq > 4)?.state).toBe("invalid");
+    expect(runFinished(bad.run)).toBe(false);
+    expect(auditDelivery(bad.run, at(6)).verdict).not.toBe("pass");
+  });
+
+  it("a malformed applies spec is a declaration error in resolveGates (③ live)", () => {
+    for (const applies of [null, 42, "src/", {}, { files: null }, { files: 42 }, { files: ["src/"], extras: true }]) {
+      expect(() => resolveGates({ gates: [{ ...TYPECHECK, applies } as unknown as GateSpec] }, null), JSON.stringify(applies)).toThrow(/malformed applies/);
+    }
+    // Valid shapes still resolve and sanitize (dedupe, order-insensitive).
+    expect(resolveGates({ gates: [{ ...TYPECHECK, applies: { files: ["src/", "src/"] } }] }, null)[0]?.applies).toEqual({ files: ["src/"] });
+  });
+
+  it("persisted junk applies normalize to missing and the gate can no longer be released by task records (③ persisted)", () => {
+    const quality = normalizeQuality({
+      version: 1,
+      outOfScope: [],
+      allowedArtifacts: [],
+      gates: [{ ...TYPECHECK, applies: { files: 42 } } as unknown as GateSpec],
+      runs: [record({}), record({ id: "G2", seq: 2, gateId: "test" })],
+      evidence: [],
+      repairs: [],
+      budget: { max: 3, used: 0 },
+      status: "active",
+    })!;
+    expect(quality.gates[0]?.applies).toBeUndefined();
+    const run = { ...clean(gated(allDone())), quality };
+    expect(runFinished(run)).toBe(false);
+    const audit = auditDelivery(run, at(9));
+    expect(audit.verdict).toBe("fail");
+    expect(audit.gaps.join("\n")).toContain('run-level gate "typecheck" not satisfied');
   });
 });
