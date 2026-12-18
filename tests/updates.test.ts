@@ -102,7 +102,13 @@ describe.skipIf(process.platform === "win32")("serving an earlier version's sock
       socket.on("error", reject);
       socket.write("ping\n");
     });
-  const answering = (text: string) => createServer((socket) => socket.end(text));
+  // listenWhenFree probes a live socket by connecting and destroying at once without reading the reply; on Linux the
+  // peer then reads ECONNRESET instead of EOF, which real workers tolerate, so the toy servers ignore it too.
+  const answering = (text: string) =>
+    createServer((socket) => {
+      socket.on("error", () => undefined);
+      socket.end(text);
+    });
   const listening = (server: Server) => new Promise<void>((resolve) => (server.listening ? resolve() : server.once("listening", () => resolve())));
 
   it("waits while the earlier worker still serves it, then takes it", async () => {
