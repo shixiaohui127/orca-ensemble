@@ -393,8 +393,9 @@ function atFence(entry, fence) {
 function evidenceEntries(run, record) {
   const quality = run.quality;
   const paths = [];
+  if (!Array.isArray(record.evidence)) return { paths: null };
   for (const id of record.evidence) {
-    const entry = quality.evidence.find((evidence) => evidence.id === id);
+    const entry = quality.evidence.find((evidence) => evidence !== null && evidence.id === id);
     if (!entry || entry.kind !== "changed-paths") continue;
     try {
       const parsed = JSON.parse(entry.content ?? "");
@@ -417,6 +418,7 @@ function reviewRequirement(run, task) {
     quality.runs.filter((entry) => !(entry.kind === "review" && entry.taskId === task.id)).flatMap((entry) => entry.evidence)
   );
   for (const entry of quality.evidence) {
+    if (entry === null || typeof entry !== "object") continue;
     if (entry.kind !== "changed-paths") continue;
     if (fromReviews.has(entry.id) && !fromOthers.has(entry.id)) continue;
     try {
@@ -457,7 +459,7 @@ function verificationOf(run, task) {
     let rank;
     if (record === void 0 || record.state === "stale") rank = 1;
     else if (record.state === "infra-error") rank = 3;
-    else if (record.state === "invalid") rank = 3;
+    else if (record.state === "invalid") rank = record.invalidReason ? 3 : 2;
     else if (record.state === "failed") rank = 2;
     else if (record.state === "passed" && gate.kind === "review") rank = reviewCovers(run, record, task).ok ? 0 : 2;
     else if (record.state === "waived") rank = waiverShaped(record.waiver) ? 0 : 2;
@@ -586,6 +588,7 @@ function deliveryGaps(run) {
   const released = quality.allowedArtifacts ?? [];
   const isReleased = (path) => released.some((pattern) => matchPath(pattern, path) || matchPath(path, pattern));
   for (const entry of quality.evidence) {
+    if (entry === null || typeof entry !== "object") continue;
     if (entry.kind !== "changed-paths") continue;
     let paths = null;
     try {
@@ -621,13 +624,19 @@ function evaluateDelivery(run) {
 }
 var deliverySatisfied = (run) => !gatesOn(run) || evaluateDelivery(run).verdict === "pass";
 var qualityBlocksFinish = (run) => !deliverySatisfied(run);
-var severityMalformed = (findings) => (Array.isArray(findings) ? findings : []).some((item) => {
-  const severity = item?.severity;
-  return severity !== "blocker" && severity !== "high" && severity !== "medium" && severity !== "low";
-});
+var severityMalformed = (findings) => {
+  if (findings === void 0) return false;
+  if (!Array.isArray(findings)) return true;
+  return findings.some((item) => {
+    if (item === null || typeof item !== "object") return true;
+    const severity = item.severity;
+    return severity !== "blocker" && severity !== "high" && severity !== "medium" && severity !== "low";
+  });
+};
+var MALFORMED_REASONS = ["malformed-finding", "malformed-waiver", "malformed-applies"];
 function statusFor(run) {
   const quality = run.quality;
-  if (quality.runs.some((entry) => entry.state === "invalid")) return "needs-human";
+  if (quality.runs.some((entry) => entry.state === "invalid" && entry.invalidReason !== void 0)) return "needs-human";
   const pending = pendingGates(run);
   for (const task of pending) {
     const fence = fenceOf(task);
@@ -661,7 +670,9 @@ var qualityStatus = (run) => gatesOn(run) ? statusFor(run) : "off";
 var countFindings = (records) => {
   const counts = { blocker: 0, high: 0, medium: 0, low: 0 };
   for (const record of records) {
+    if (!Array.isArray(record.findings)) continue;
     for (const finding of record.findings) {
+      if (finding === null || typeof finding !== "object") continue;
       if (finding.resolved) continue;
       if (finding.severity === "blocker" || finding.severity === "high" || finding.severity === "medium" || finding.severity === "low") {
         counts[finding.severity] += 1;
@@ -688,6 +699,7 @@ function traceQuality(before, after) {
     events.push({ component: "gates", action: "repair", direction: "out", from: "plugin", to: [repair.by], subject: repair.taskId, note: `repair #${repair.seq}` });
   }
   for (const entry of quality.evidence) {
+    if (entry === null || typeof entry !== "object") continue;
     if (prev?.evidence.some((captured) => captured.id === entry.id)) continue;
     events.push({ component: "evidence", action: "verify", direction: "in", from: entry.capturedBy, to: [], subject: entry.id, note: entry.kind });
   }
@@ -739,7 +751,7 @@ function normalizeQuality(quality) {
   const kindOf = (gateId) => gates.find((gate) => gate.id === gateId)?.kind ?? "command";
   const runs = (Array.isArray(q.runs) ? q.runs : []).map((entry) => {
     const record = entry;
-    const findings = (Array.isArray(record.findings) ? record.findings : []).map((item) => {
+    const findings = (Array.isArray(record.findings) ? record.findings : []).filter((item) => item !== null && typeof item === "object").map((item) => {
       const finding = item;
       return {
         ...finding,
@@ -751,7 +763,8 @@ function normalizeQuality(quality) {
     const malformedWaiver = record.state === "waived" && !waiverShaped(record.waiver);
     const malformedFinding = !malformedWaiver && severityMalformed(record.findings);
     const unknownState = !GATE_STATES.includes(record.state);
-    const invalidReason = malformedWaiver ? "malformed-waiver" : malformedFinding ? "malformed-finding" : void 0;
+    const carried = record.state === "invalid" && typeof record.invalidReason === "string" && MALFORMED_REASONS.includes(record.invalidReason) ? record.invalidReason : void 0;
+    const invalidReason = malformedWaiver ? "malformed-waiver" : malformedFinding ? "malformed-finding" : carried;
     const seq = typeof record.seq === "number" && Number.isFinite(record.seq) ? record.seq : 0;
     const waiverOk = waiverShaped(record.waiver);
     return {
@@ -772,7 +785,7 @@ function normalizeQuality(quality) {
       findings
     };
   });
-  const evidence = (Array.isArray(q.evidence) ? q.evidence : []).map((item) => {
+  const evidence = (Array.isArray(q.evidence) ? q.evidence : []).filter((item) => item !== null && typeof item === "object").map((item) => {
     const entry = item;
     const kind = entry.kind === "gate-output" || entry.kind === "artifact-digest" || entry.kind === "changed-paths" || entry.kind === "review" || entry.kind === "waiver" || entry.kind === "attestation" ? entry.kind : entry.kind === "log-tail" || entry.kind === "exit-code" ? "gate-output" : "attestation";
     return {

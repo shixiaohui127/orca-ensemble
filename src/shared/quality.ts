@@ -90,7 +90,9 @@ export interface GateRun {
   findings: Finding[];
   waiver?: { by: "user"; reason: string; at: string };
   independence?: ReviewerIndependence;
-  invalidReason?: "malformed-finding" | "malformed-waiver"; // v1.2 (B/D): derived protocol-malformation marker — never self-reported
+  // v1.2 (B/D) + QA round 7 (High): derived protocol-malformation marker —
+  // never self-reported. malformed-applies is reserved for the S2 ingress.
+  invalidReason?: "malformed-finding" | "malformed-waiver" | "malformed-applies";
 }
 
 export interface RepairRecord {
@@ -458,8 +460,9 @@ export function staleRuns(run: Run, taskId: string): GateRun[] {
 function evidenceEntries(run: Run, record: GateRun): { paths: string[] | null } {
   const quality = run.quality!;
   const paths: string[] = [];
+  if (!Array.isArray(record.evidence)) return { paths: null }; // QA round 7: raw junk must fail closed, not crash
   for (const id of record.evidence) {
-    const entry = quality.evidence.find((evidence) => evidence.id === id);
+    const entry = quality.evidence.find((evidence) => evidence !== null && evidence.id === id);
     if (!entry || entry.kind !== "changed-paths") continue;
     try {
       const parsed: unknown = JSON.parse(entry.content ?? "");
@@ -489,6 +492,7 @@ function reviewRequirement(run: Run, task: BoardTask): string[] {
     quality.runs.filter((entry) => !(entry.kind === "review" && entry.taskId === task.id)).flatMap((entry) => entry.evidence),
   );
   for (const entry of quality.evidence) {
+    if (entry === null || typeof entry !== "object") continue; // QA round 7: junk-safe
     if (entry.kind !== "changed-paths") continue;
     // A review's own capture grows the requirement only if some non-review
     // record (e.g. a command gate) also captured it — otherwise excluded.
@@ -540,9 +544,10 @@ export function verificationOf(run: Run, task: BoardTask): TaskVerification["sta
     let rank: number;
     if (record === undefined || record.state === "stale") rank = 1;
     else if (record.state === "infra-error") rank = 3;
-    // v1.2 (B): a malformed record is a protocol breach — the verification
-    // waits for a human, it is not merely "failed".
-    else if (record.state === "invalid") rank = 3;
+    // v1.2 (B) + QA round 7 (High): a MALFORMED record waits for a human; a
+    // bare invalid (scope breach, no malformed-* marker) is repairable and
+    // routes like a plain failure.
+    else if (record.state === "invalid") rank = record.invalidReason ? 3 : 2;
     else if (record.state === "failed") rank = 2;
     else if (record.state === "passed" && gate.kind === "review") rank = reviewCovers(run, record, task).ok ? 0 : 2;
     // B2: a waived result without a shape-valid waiver object proves nothing.
@@ -728,6 +733,7 @@ export function deliveryGaps(run: Run): string[] {
   const released = quality.allowedArtifacts ?? [];
   const isReleased = (path: string): boolean => released.some((pattern) => matchPath(pattern, path) || matchPath(path, pattern));
   for (const entry of quality.evidence) {
+    if (entry === null || typeof entry !== "object") continue; // QA round 7: junk-safe
     if (entry.kind !== "changed-paths") continue;
     let paths: string[] | null = null;
     try {
@@ -799,15 +805,43 @@ function recomputeVerification(run: Run, task: BoardTask, now: string): TaskVeri
 // ---------------------------------------------------------------------------
 
 /**
- * v1.2 (B): the ONE finding-shape scan shared by live ingress
- * (applyGateResult) and persisted normalize (normalizeQuality). An unknown
- * severity fails the record closed.
+ * v1.2 (B) + QA round 7 (Blocker): the ONE finding-shape scan shared by live
+ * ingress (applyGateResult) and persisted normalize (normalizeQuality).
+ * `findings` is well-formed only when absent, or an array whose every entry
+ * is a non-null object carrying a legal severity. Anything else — non-array
+ * containers (object/number/string), null/undefined/primitive entries, junk
+ * severities — fails the record closed (invalid + malformed-finding). It
+ * must never crash a downstream consumer nor silently pass.
  */
-const severityMalformed = (findings: unknown): boolean =>
-  (Array.isArray(findings) ? findings : []).some((item) => {
-    const severity = (item as { severity?: unknown } | undefined)?.severity;
+const severityMalformed = (findings: unknown): boolean => {
+  if (findings === undefined) return false;
+  if (!Array.isArray(findings)) return true;
+  return findings.some((item) => {
+    if (item === null || typeof item !== "object") return true;
+    const severity = (item as { severity?: unknown }).severity;
     return severity !== "blocker" && severity !== "high" && severity !== "medium" && severity !== "low";
   });
+};
+
+// QA round 7 (High): routing keys shared by verificationOf/statusFor/
+// requestRepair — a record carrying one of these is a protocol breach that
+// only a human can clear; a bare invalid (no reason) is a repairable scope
+// breach that routes like a plain failure.
+const MALFORMED_REASONS: readonly string[] = ["malformed-finding", "malformed-waiver", "malformed-applies"];
+const malformedRecord = (record: GateRun): boolean => record.state === "invalid" && record.invalidReason !== undefined && MALFORMED_REASONS.includes(record.invalidReason);
+
+/** QA round 7 (Blocker) companion: storage sanitizer — keeps diagnostics
+ * (raw surviving entries) while guaranteeing consumers an array of objects
+ * only, so audit/normalize/count never throw on stored shapes. */
+const findingsSanitized = (findings: unknown): Finding[] | undefined => {
+  if (findings === undefined) return undefined;
+  if (!Array.isArray(findings)) return [];
+  return findings.filter((item): item is Finding => item !== null && typeof item === "object");
+};
+
+/** QA round 7 low (accepted): live evidence must coerce, never throw. */
+const evidenceIds = (evidence: unknown): string[] =>
+  Array.isArray(evidence) ? evidence.filter((id): id is string => typeof id === "string") : [];
 
 /**
  * v1.2 (B): live ingress normalization — runs BEFORE the replay comparison so
@@ -865,8 +899,8 @@ export function applyGateResult(run: Run, input: GateResultInput, now: string): 
       durationMs: input.durationMs,
       digest: input.digest ?? existing.digest,
       summary: input.summary ?? existing.summary,
-      evidence: [...new Set([...existing.evidence, ...(input.evidence ?? [])])],
-      findings: input.findings ?? existing.findings,
+      evidence: [...new Set([...existing.evidence, ...evidenceIds(input.evidence)])],
+      findings: findingsSanitized(input.findings) ?? existing.findings,
       independence: input.independence ?? existing.independence,
       waiver:
         input.state === "waived"
@@ -881,8 +915,8 @@ export function applyGateResult(run: Run, input: GateResultInput, now: string): 
     // same gate, task, revision, digest, outcome, author and payload, whichever
     // seq it replays.
     const digest = input.digest ?? "";
-    const evidence = [...(input.evidence ?? [])].sort();
-    const findings = JSON.stringify(input.findings ?? []);
+    const evidence = evidenceIds(input.evidence).sort();
+    const findings = JSON.stringify(findingsSanitized(input.findings) ?? []);
     const replay = runs.some(
       (entry) =>
         entry.gateId === input.gateId &&
@@ -917,8 +951,8 @@ export function applyGateResult(run: Run, input: GateResultInput, now: string): 
       exitCode: input.exitCode,
       durationMs: input.durationMs,
       summary: input.summary ?? "",
-      evidence: input.evidence ?? [],
-      findings: input.findings ?? [],
+      evidence: evidenceIds(input.evidence),
+      findings: findingsSanitized(input.findings) ?? [],
       independence: input.independence,
       waiver:
         input.state === "waived" && input.by === "user"
@@ -956,9 +990,12 @@ export function applyGateResult(run: Run, input: GateResultInput, now: string): 
  */
 function statusFor(run: Run): Exclude<QualityStatus, "off"> {
   const quality = run.quality!;
-  // v1.2 (B): any invalid record — required or optional, latest or superseded —
-  // is a protocol breach on this run and always needs a human.
-  if (quality.runs.some((entry) => entry.state === "invalid")) return "needs-human";
+  // v1.2 (B) + QA round 7 (High): a MALFORMED record — any malformed-*
+  // invalidReason, required or optional, latest or superseded — is a
+  // protocol breach that needs a human. A bare invalid (scope breach, no
+  // reason) is repairable: it routes as failed (verificationOf and
+  // requestRepair), never here.
+  if (quality.runs.some((entry) => entry.state === "invalid" && entry.invalidReason !== undefined)) return "needs-human";
   const pending = pendingGates(run);
   for (const task of pending) {
     const fence = fenceOf(task);
@@ -1037,7 +1074,10 @@ export function requestRepair(
     record !== undefined &&
     record.taskId === taskId &&
     atFence(record, fence) &&
-    (record.state === "failed" || record.state === "invalid");
+    // QA round 7 (High): malformed-* records are not repairable — they route
+    // needs-human via the `!cited` guard below; only a bare invalid (scope
+    // breach) repairs like a plain failure.
+    (record.state === "failed" || (record.state === "invalid" && !record.invalidReason));
   const emptyCause = !cause.gateRunId && !(cause.findingIds && cause.findingIds.length > 0);
   if (!cited || emptyCause) {
     return { run: needsHuman(run, now), action: "needs-human" };
@@ -1112,7 +1152,9 @@ export function pickReviewer(
 const countFindings = (records: GateRun[]): DeliveryAudit["findings"] => {
   const counts = { blocker: 0, high: 0, medium: 0, low: 0 };
   for (const record of records) {
+    if (!Array.isArray(record.findings)) continue; // QA round 7: junk-safe
     for (const finding of record.findings) {
+      if (finding === null || typeof finding !== "object") continue;
       if (finding.resolved) continue;
       if (finding.severity === "blocker" || finding.severity === "high" || finding.severity === "medium" || finding.severity === "low") {
         counts[finding.severity] += 1;
@@ -1272,6 +1314,7 @@ export function auditDelivery(run: Run, now: string): DeliveryAudit {
   const released = quality?.allowedArtifacts ?? [];
   const isReleased = (path: string): boolean => released.some((pattern) => matchPath(pattern, path) || matchPath(path, pattern));
   for (const entry of quality?.evidence ?? []) {
+    if (entry === null || typeof entry !== "object") continue; // QA round 7: junk-safe
     if (entry.kind !== "changed-paths") continue;
     let paths: string[] | null = null;
     try {
@@ -1309,7 +1352,13 @@ export function auditDelivery(run: Run, now: string): DeliveryAudit {
     const gate = quality!.gates.find((entry) => entry.id === record.gateId);
     const task = record.taskId === null ? undefined : run.tasks.find((entry) => entry.id === record.taskId);
     const superseded = task !== undefined && verificationOf(run, task) === "passed";
-    if ((record.state === "failed" || record.state === "invalid") && (gate?.required === false || superseded)) {
+    const optionalish = gate?.required === false || superseded;
+    // QA round 7 (Medium): a malformed record is never "non-blocking" — the
+    // status routes it needs-human, so the copy must say so. Verdict stays
+    // single-sourced from evaluateDelivery below; this is display only.
+    if (record.state === "invalid" && record.invalidReason !== undefined && optionalish) {
+      violations.push(`gate ${record.gateId} malformed (${record.invalidReason}) — needs-human`);
+    } else if ((record.state === "failed" || record.state === "invalid") && optionalish) {
       warnings.push(`gate ${record.gateId} failed (non-blocking)`);
     }
   }
@@ -1356,6 +1405,7 @@ export function traceQuality(before: Run | null, after: Run): NewEvent[] {
     events.push({ component: "gates", action: "repair", direction: "out", from: "plugin", to: [repair.by], subject: repair.taskId, note: `repair #${repair.seq}` });
   }
   for (const entry of quality.evidence) {
+    if (entry === null || typeof entry !== "object") continue; // QA round 7: junk-safe
     if (prev?.evidence.some((captured) => captured.id === entry.id)) continue;
     events.push({ component: "evidence", action: "verify", direction: "in", from: entry.capturedBy, to: [], subject: entry.id, note: entry.kind });
   }
@@ -1438,7 +1488,9 @@ export function normalizeQuality(quality: unknown): RunQuality {
     gates.find((gate) => gate.id === gateId)?.kind ?? "command";
   const runs = (Array.isArray(q.runs) ? q.runs : []).map((entry) => {
     const record = entry as Record<string, unknown>;
-    const findings = (Array.isArray(record.findings) ? record.findings : []).map((item) => {
+    const findings = (Array.isArray(record.findings) ? record.findings : [])
+      .filter((item) => item !== null && typeof item === "object") // QA round 7: junk-safe before property access
+      .map((item) => {
       const finding = item as Record<string, unknown>;
       // QA round 6 (Blocker ②): an unknown severity no longer escalates — the
       // raw value is kept as diagnostics and the RECORD becomes invalid
@@ -1457,11 +1509,17 @@ export function normalizeQuality(quality: unknown): RunQuality {
     const malformedWaiver = record.state === "waived" && !waiverShaped(record.waiver as GateRun["waiver"]);
     const malformedFinding = !malformedWaiver && severityMalformed(record.findings);
     const unknownState = !GATE_STATES.includes(record.state as GateState);
+    // QA round 7 (High): carry a known malformed-* reason across re-normalize
+    // so routing cannot flip when a record passes through normalize twice.
+    const carried =
+      record.state === "invalid" && typeof record.invalidReason === "string" && MALFORMED_REASONS.includes(record.invalidReason)
+        ? (record.invalidReason as GateRun["invalidReason"])
+        : undefined;
     const invalidReason: GateRun["invalidReason"] = malformedWaiver
       ? "malformed-waiver"
       : malformedFinding
         ? "malformed-finding"
-        : undefined;
+        : carried;
     // H6: legacy records may miss structural fields — fill them (fail-closed:
     // a record without a usable state is invalid, not passed).
     const seq = typeof record.seq === "number" && Number.isFinite(record.seq) ? record.seq : 0;
@@ -1484,7 +1542,9 @@ export function normalizeQuality(quality: unknown): RunQuality {
       findings,
     };
   }) as GateRun[];
-  const evidence = (Array.isArray(q.evidence) ? q.evidence : []).map((item) => {
+  const evidence = (Array.isArray(q.evidence) ? q.evidence : [])
+    .filter((item) => item !== null && typeof item === "object") // QA round 7: junk-safe
+    .map((item) => {
     const entry = item as Record<string, unknown>;
     const kind = entry.kind === "gate-output" || entry.kind === "artifact-digest" || entry.kind === "changed-paths" || entry.kind === "review" || entry.kind === "waiver" || entry.kind === "attestation"
       ? entry.kind

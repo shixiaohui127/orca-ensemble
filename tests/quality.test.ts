@@ -1582,3 +1582,156 @@ describe("v1.2 alignment: invalidReason markers, global invalid scan, replay ide
     expect(again.run.quality!.runs.filter((entry) => entry.state === "invalid")).toHaveLength(1);
   });
 });
+
+describe("round 7 QA: findings shapes, invalid routing, garbage-proof evaluators", () => {
+  const JUNK_FINDINGS: unknown[] = [
+    { id: "F1", severity: "high", problem: "not a container" }, // bare object container
+    "severity high, but a string",
+    42,
+    null,
+    [{ id: "F1", severity: "high", problem: "ok" }, null],
+    [{ id: "F1", severity: "high", problem: "ok" }, undefined],
+    [{ id: "F1", severity: "high", problem: "ok" }, 42],
+    [{ id: "F1", severity: "high", problem: "ok" }, "junk entry"],
+    [{ id: "F1", severity: "high", problem: "ok" }, { id: "F2", severity: "fatal", problem: "junk severity" }],
+  ];
+
+  it("malformed findings containers/entries fail closed on the LIVE path without throwing (blocker)", () => {
+    for (const [index, junk] of JUNK_FINDINGS.entries()) {
+      const run = clean(gated(allDone()));
+      const bad = applyGateResult(run, result({ state: "passed", summary: "looks fine", findings: junk as GateResultInput["findings"] }), at(5));
+      const invalid = bad.run.quality!.runs.filter((entry) => entry.state === "invalid");
+      expect(invalid, `junk#${index}`).toHaveLength(1);
+      expect(invalid[0]?.invalidReason, `junk#${index}`).toBe("malformed-finding");
+      expect(qualityStatus(bad.run), `junk#${index}`).toBe("needs-human");
+      expect(runFinished(bad.run), `junk#${index}`).toBe(false);
+      expect(auditDelivery(bad.run, at(6)).verdict, `junk#${index}`).toBe("needs-human");
+    }
+    // undefined still means "no findings" — a clean result stays clean.
+    const ok = { ...applyGateResult(clean(gated(allDone())), result({ state: "passed", summary: "clean" }), at(5)).run, round: 2 };
+    expect(qualityStatus(ok)).not.toBe("needs-human");
+    expect(runFinished(ok)).toBe(true);
+    expect(auditDelivery(ok, at(6)).verdict).toBe("pass");
+  });
+
+  it("malformed findings containers/entries fail closed on the PERSISTED path without throwing (blocker)", () => {
+    for (const [index, junk] of JUNK_FINDINGS.entries()) {
+      const quality = normalizeQuality({
+        version: 1, outOfScope: [], allowedArtifacts: [], gates: [TYPECHECK, TEST],
+        runs: [record({ state: "passed", summary: "looks fine", findings: junk as GateRun["findings"] })],
+        evidence: [], repairs: [], budget: { max: 3, used: 0 }, status: "active",
+      });
+      expect(quality, `junk#${index}`).not.toBeNull();
+      expect(quality!.runs[0]?.state, `junk#${index}`).toBe("invalid");
+      expect(quality!.runs[0]?.invalidReason, `junk#${index}`).toBe("malformed-finding");
+      const run = { ...clean(gated(allDone())), quality };
+      expect(auditDelivery(run, at(9)).verdict, `junk#${index}`).toBe("needs-human");
+      expect(runFinished(run), `junk#${index}`).toBe(false);
+    }
+    // Round-trip stable: re-normalizing a malformed record keeps invalid + reason.
+    const once = normalizeQuality({ version: 1, outOfScope: [], allowedArtifacts: [], gates: [TYPECHECK, TEST], runs: [record({ findings: "junk" as unknown as GateRun["findings"] })], evidence: [], repairs: [], budget: { max: 3, used: 0 }, status: "active" })!;
+    const twice = normalizeQuality(once)!;
+    expect(twice.runs[0]?.state).toBe("invalid");
+    expect(twice.runs[0]?.invalidReason).toBe("malformed-finding");
+  });
+
+  it("a scope invalid (no invalidReason) routes as failed and stays repairable (high)", () => {
+    const base = clean(gated(allDone()));
+    const run = { ...base, quality: { ...base.quality!, runs: base.quality!.runs.map((entry) => (entry.id === "G1" ? { ...entry, state: "invalid" as const, invalidReason: undefined } : entry)) } };
+    expect(verificationOf(run, run.tasks[0]!)).toBe("failed");
+    expect(qualityStatus(run)).not.toBe("needs-human");
+    expect(auditDelivery(run, at(9)).verdict).toBe("fail");
+    expect(requestRepair(run, "T1", { gateRunId: "G1" }, at(10)).action).toBe("repair");
+    expect(runFinished(run)).toBe(false);
+  });
+
+  it("protocol-malformed invalid routes to needs-human and requestRepair refuses to repair (high)", () => {
+    for (const reason of ["malformed-finding", "malformed-waiver", "malformed-applies"] as const) {
+      const base = clean(gated(allDone()));
+      const run = { ...base, quality: { ...base.quality!, runs: base.quality!.runs.map((entry) => (entry.id === "G1" ? { ...entry, state: "invalid" as const, invalidReason: reason } : entry)) } };
+      expect(verificationOf(run, run.tasks[0]!), reason).toBe("needs-human");
+      expect(qualityStatus(run), reason).toBe("needs-human");
+      expect(auditDelivery(run, at(9)).verdict, reason).toBe("needs-human");
+      const repair = requestRepair(run, "T1", { gateRunId: "G1" }, at(10));
+      expect(repair.action, reason).toBe("needs-human");
+      expect(repair.run.quality!.budget.used, reason).toBe(0);
+    }
+  });
+
+  it("audit copy: a malformed invalid on an optional gate is never 'non-blocking' (medium)", () => {
+    const base = clean(gated(allDone()));
+    const optGate: GateSpec = { id: "opt", kind: "command", command: "npm run -s opt", title: "Optional", required: false, source: "team" };
+    const addOpt = (state: GateRun["state"], invalidReason?: GateRun["invalidReason"]) => ({
+      ...base,
+      quality: normalizeQuality({ ...base.quality!, gates: [...base.quality!.gates, optGate], runs: [...base.quality!.runs, record({ id: "GO1", seq: 9, gateId: "opt", state, invalidReason })], status: "active" })!,
+    });
+    const malformedAudit = auditDelivery(addOpt("invalid", "malformed-finding"), at(9));
+    expect(malformedAudit.verdict).toBe("needs-human");
+    const text = malformedAudit.gaps.join("\n");
+    expect(text).toContain("malformed (malformed-finding)");
+    expect(text).toContain("needs-human");
+    expect(text).not.toContain("non-blocking");
+    // A scope invalid on an optional gate may keep the non-blocking wording.
+    const scopeAudit = auditDelivery(addOpt("invalid", undefined), at(9));
+    expect(scopeAudit.gaps.join("\n")).toContain("failed (non-blocking)");
+  });
+
+  it("invariant: no JSON garbage in GateRun/Evidence/Finding/GateSpec fields can crash the evaluators (全函数)", () => {
+    const GARBAGE: unknown[] = [null, 42, "junk", true, {}, { a: { b: [{ c: 42 }] } }, [], ["x"], [{}], [{ severity: { deep: true } }]];
+    const injections: { label: string; apply: (run: Run) => Run }[] = [];
+    const runFields = ["id", "seq", "gateId", "kind", "taskId", "taskRevision", "digest", "state", "by", "startedAt", "finishedAt", "exitCode", "durationMs", "summary", "evidence", "findings", "waiver", "independence", "invalidReason"] as const;
+    for (const field of runFields)
+      for (const garbage of GARBAGE)
+        injections.push({
+          label: `GateRun.${field}=${JSON.stringify(garbage)?.slice(0, 20)}`,
+          apply: (run) => ({ ...run, quality: { ...run.quality!, runs: run.quality!.runs.map((entry, index) => (index === 0 ? ({ ...entry, [field]: garbage } as GateRun) : entry)) } }),
+        });
+    const evidenceFields = ["id", "kind", "gateRunId", "taskId", "taskRevision", "path", "sha256", "size", "content", "file", "capturedAt", "capturedBy"] as const;
+    for (const field of evidenceFields)
+      for (const garbage of GARBAGE)
+        injections.push({
+          label: `Evidence.${field}=${JSON.stringify(garbage)?.slice(0, 20)}`,
+          apply: (run) => ({
+            ...run,
+            quality: {
+              ...run.quality!,
+              evidence: [{ id: "EX1", kind: "changed-paths", gateRunId: "G1", taskId: "T1", taskRevision: 0, content: JSON.stringify(["src/api.ts"]), capturedAt: T0, capturedBy: "plugin", [field]: garbage } as RunQuality["evidence"][number]],
+            },
+          }),
+        });
+    const findingFields = ["id", "severity", "path", "line", "problem", "requiredFix", "resolved"] as const;
+    for (const field of findingFields)
+      for (const garbage of GARBAGE)
+        injections.push({
+          label: `Finding.${field}=${JSON.stringify(garbage)?.slice(0, 20)}`,
+          apply: (run) => ({
+            ...run,
+            quality: {
+              ...run.quality!,
+              runs: run.quality!.runs.map((entry, index) => (index === 0 ? { ...entry, findings: [{ id: "F1", severity: "low", problem: "p", resolved: false, [field]: garbage }] as GateRun["findings"] } : entry)),
+            },
+          }),
+        });
+    const specFields = ["id", "title", "kind", "command", "commandGateId", "timeoutMs", "applies", "required", "source"] as const;
+    for (const field of specFields)
+      for (const garbage of GARBAGE)
+        injections.push({
+          label: `GateSpec.${field}=${JSON.stringify(garbage)?.slice(0, 20)}`,
+          apply: (run) => ({ ...run, quality: { ...run.quality!, gates: run.quality!.gates.map((gate, index) => (index === 0 ? ({ ...gate, [field]: garbage } as GateSpec) : gate)) } }),
+        });
+
+    const base = clean(gated(allDone()));
+    for (const { label, apply } of injections) {
+      const raw = apply(base);
+      let verdict: string | undefined;
+      expect(() => { verdict = auditDelivery(raw, at(9)).verdict; }, label).not.toThrow();
+      expect(() => qualityStatus(raw), label).not.toThrow();
+      expect(() => qualityBlocksFinish(raw), label).not.toThrow();
+      expect(["pass", "fail", "needs-human"], label).toContain(verdict);
+      const normalized = normalizeQuality(raw.quality!);
+      if (normalized) {
+        expect(["pass", "fail", "needs-human"], `${label} (normalized)`).toContain(auditDelivery({ ...raw, quality: normalized }, at(9)).verdict);
+      }
+    }
+  });
+});
