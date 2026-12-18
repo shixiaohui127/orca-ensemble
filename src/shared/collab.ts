@@ -1,6 +1,7 @@
 // The state of one collaboration run: the request the lead hands to members, the members working on it and, in team
 // mode, the shared board. Pure functions only, so the daemon handlers and the tests share them.
 import type { RunEvent } from "./flow";
+import { normalizeQuality, type RunQuality, type TaskVerification } from "./quality";
 import { LEGACY_MESSAGE_PREFIX, MODE_SPECS, PLUGIN_MESSAGE_PREFIX, type CollabMode, type PromptLanguage } from "./modes";
 
 export const POST_KINDS = ["brief", "update", "finding", "question", "answer", "done", "note"] as const;
@@ -102,6 +103,8 @@ export interface BoardTask {
   feedback: string;
   /** The member that last gave it back unfinished; the plugin doesn't hand it straight back to that member. */
   returnedBy: string | null;
+  /** In a run with quality gates: the plugin's verdict on this task's latest done declaration (see quality.ts). */
+  verification?: TaskVerification;
   /** "lead", or the role of the member that added it. */
   createdBy: string;
   updatedAt: string;
@@ -191,6 +194,8 @@ export interface Run {
   eventSeq: number;
   /** Delegation runs: each split of a request into packets, and its summary. */
   batches: DelegationBatch[];
+  /** In a run with quality gates on: the gates, their results, and the delivery audit (see quality.ts). */
+  quality?: RunQuality;
 }
 
 /** Wake-ups a member can get for posts addressed to it, per round. */
@@ -276,7 +281,14 @@ export function normalizeRun(run: Run): Run {
     events: Array.isArray(run.events) ? run.events : [],
     batches: Array.isArray(run.batches) ? run.batches : [],
     eventSeq: run.eventSeq ?? (Array.isArray(run.events) ? run.events.at(-1)?.seq ?? 0 : 0),
-    tasks: (Array.isArray(run.tasks) ? run.tasks : []).map((task) => ({ ...task, plan: task.plan ? { ...task.plan, delivered: task.plan.delivered ?? true } : null, feedback: task.feedback ?? "", returnedBy: task.returnedBy ?? null })),
+    ...(run.quality ? { quality: normalizeQuality(run.quality) } : {}),
+    tasks: (Array.isArray(run.tasks) ? run.tasks : []).map((task) => ({
+      ...task,
+      plan: task.plan ? { ...task.plan, delivered: task.plan.delivered ?? true } : null,
+      feedback: task.feedback ?? "",
+      returnedBy: task.returnedBy ?? null,
+      ...(task.verification ? { verification: { ...task.verification, revision: task.verification.revision ?? 0, gateRuns: task.verification.gateRuns ?? [] } } : {}),
+    })),
     members: run.members.map((member) => ({ ...member, dispatches: member.dispatches ?? 0, inboxSeq: member.inboxSeq ?? 0, retired: member.retired ?? false, attentionTold: member.attentionTold ?? "", reminders: member.reminders ?? 0, roundOwed: member.roundOwed ?? 0 })),
   };
 }

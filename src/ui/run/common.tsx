@@ -24,6 +24,9 @@ export const COMPONENT_ICON: Record<RunComponent, string> = {
   contexts: "boxes",
   reports: "inbox",
   summary: "merge",
+  gates: "lock",
+  evidence: "layers",
+  audit: "check-circle",
 };
 
 export const pageIcon = (page: ComponentPage) => (page === "flow" ? "activity" : COMPONENT_ICON[page]);
@@ -122,6 +125,11 @@ export function summaryOf(component: RunComponent, run: RunView, pending: Pendin
       if (last?.summarized) return t("flow.summary.summarized", { round: last.round });
       return last && run.members.length && run.members.every((member) => member.state === "done" || member.state === "failed") ? t("flow.summary.summaryWaiting") : t("flow.summary.summaryNone");
     }
+    // The quality components get live summaries with the gates UI (S4); their pages aren't reachable yet.
+    case "gates":
+    case "evidence":
+    case "audit":
+      return "—";
   }
 }
 

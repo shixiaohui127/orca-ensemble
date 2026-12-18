@@ -5,15 +5,17 @@
 // is traced the same way.
 import type { BoardTask, Run } from "./collab";
 import type { CollabMode } from "./modes";
+import { traceQuality } from "./quality";
 
-/** The parts of a collaboration mode that agents read from and write to. */
-export const RUN_COMPONENTS = ["brief", "tasks", "plans", "board", "claims", "split", "contexts", "reports", "summary"] as const;
+/** The parts of a collaboration mode that agents read from and write to; gates/evidence/audit exist in gated runs. */
+export const RUN_COMPONENTS = ["brief", "tasks", "plans", "board", "claims", "split", "contexts", "reports", "summary", "gates", "evidence", "audit"] as const;
 export type RunComponent = (typeof RUN_COMPONENTS)[number];
 
 export const FLOW_ACTIONS = [
   "confirm", "publish", "deliver", "add", "update", "drop", "reopen", "claim", "assign", "done", "release", "reassign", "reject",
   "submit", "approve", "return", "verdict", "notify", "post", "read", "round", "conflict", "report", "collect", "close", "selfClaim",
   "split", "followup", "warn", "start", "continue", "attention", "resume", "summarize",
+  "verify", "fail", "repair", "waive", "stale", "audit",
 ] as const;
 export type FlowAction = (typeof FLOW_ACTIONS)[number];
 
@@ -155,6 +157,7 @@ export function traceRun(before: Run | null, after: Run, actor: FlowParty = "plu
     add("board", "round", "out", actor, after.members.filter((member) => member.state === "working").map((member) => member.agentId), String(after.round));
   }
   if (before && prior.status === "active" && after.status === "closed") add(delegation ? "summary" : "tasks", "close", "in", actor);
+  events.push(...traceQuality(before, after));
   return events;
 }
 

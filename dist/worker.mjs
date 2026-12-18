@@ -316,6 +316,59 @@ __export(prompt_exports, {
   verdictLine: () => verdictLine
 });
 
+// src/shared/quality.ts
+var QUALITY_VERSION = 1;
+var MAX_REPAIRS = 3;
+var clip = (text2, max) => text2.length <= max ? text2 : `${text2.slice(0, max - 1).trimEnd()}…`;
+function traceQuality(before, after) {
+  const events = [];
+  const prior = before?.quality;
+  const quality = after.quality;
+  if (!quality) return events;
+  const add = (component, action, direction, from, to = [], subject = "", note = "") => events.push({ component, action, direction, from, to, subject, note });
+  for (const record of quality.runs) {
+    const old = prior?.runs.find((entry) => entry.id === record.id);
+    if (old && old.state === record.state) continue;
+    if (record.state === "queued" || record.state === "running") continue;
+    const subject = record.taskId ?? record.gateId;
+    const note = clip(`${record.gateId}${record.summary ? `: ${record.summary}` : ""}`, 160);
+    if (record.state === "passed") add("gates", "verify", "in", record.agentId ?? "plugin", [], subject, note);
+    else if (record.state === "failed" || record.state === "invalid" || record.state === "infra-error") add("gates", "fail", "in", record.agentId ?? record.by ?? "plugin", [], subject, note);
+    else if (record.state === "waived") add("gates", "waive", "in", "user", [], subject, note);
+    else if (record.state === "stale") add("gates", "stale", "in", "plugin", [], subject, note);
+  }
+  const hadEvidence = new Set(prior?.evidence.map((entry) => entry.id) ?? []);
+  for (const evidence of quality.evidence) {
+    if (!hadEvidence.has(evidence.id)) add("evidence", "verify", "in", evidence.by || "plugin", [], evidence.id, clip(evidence.kind, 60));
+  }
+  const hadRepairs = new Set(prior?.repairs.map((entry) => entry.seq) ?? []);
+  for (const repair of quality.repairs) {
+    if (!hadRepairs.has(repair.seq)) add("gates", "repair", "in", repair.by || "plugin", [], repair.taskId, clip(repair.cause.gateRunId ?? "", 60));
+  }
+  if (quality.status !== prior?.status) {
+    if (quality.status === "needs-human") add("gates", "attention", "in", "plugin", [], "", "needs-human");
+    else if (quality.status === "active" && prior?.status === "needs-human") add("gates", "resume", "in", "user", [], "", "");
+  }
+  if (quality.audit && quality.audit !== prior?.audit) add("audit", "audit", "in", "plugin", [], quality.audit.verdict, "");
+  return events;
+}
+function normalizeQuality(value) {
+  if (value === void 0 || value === null || typeof value !== "object" || Array.isArray(value)) return void 0;
+  const quality = value;
+  return {
+    ...quality,
+    version: typeof quality.version === "number" ? quality.version : QUALITY_VERSION,
+    status: quality.status ?? "active",
+    gates: Array.isArray(quality.gates) ? quality.gates : [],
+    runs: Array.isArray(quality.runs) ? quality.runs : [],
+    evidence: Array.isArray(quality.evidence) ? quality.evidence : [],
+    repairs: Array.isArray(quality.repairs) ? quality.repairs : [],
+    outOfScope: Array.isArray(quality.outOfScope) ? quality.outOfScope : [],
+    allowedArtifacts: Array.isArray(quality.allowedArtifacts) ? quality.allowedArtifacts : [],
+    budget: { max: quality.budget?.max ?? MAX_REPAIRS, used: quality.budget?.used ?? 0 }
+  };
+}
+
 // src/shared/collab.ts
 var MEMBER_POST_KINDS = ["update", "finding", "question", "answer", "done"];
 var TASK_STATES = ["todo", "doing", "done", "dropped"];
@@ -384,7 +437,14 @@ function normalizeRun(run) {
     events: Array.isArray(run.events) ? run.events : [],
     batches: Array.isArray(run.batches) ? run.batches : [],
     eventSeq: run.eventSeq ?? (Array.isArray(run.events) ? run.events.at(-1)?.seq ?? 0 : 0),
-    tasks: (Array.isArray(run.tasks) ? run.tasks : []).map((task) => ({ ...task, plan: task.plan ? { ...task.plan, delivered: task.plan.delivered ?? true } : null, feedback: task.feedback ?? "", returnedBy: task.returnedBy ?? null })),
+    ...run.quality ? { quality: normalizeQuality(run.quality) } : {},
+    tasks: (Array.isArray(run.tasks) ? run.tasks : []).map((task) => ({
+      ...task,
+      plan: task.plan ? { ...task.plan, delivered: task.plan.delivered ?? true } : null,
+      feedback: task.feedback ?? "",
+      returnedBy: task.returnedBy ?? null,
+      ...task.verification ? { verification: { ...task.verification, revision: task.verification.revision ?? 0, gateRuns: task.verification.gateRuns ?? [] } } : {}
+    })),
     members: run.members.map((member) => ({ ...member, dispatches: member.dispatches ?? 0, inboxSeq: member.inboxSeq ?? 0, retired: member.retired ?? false, attentionTold: member.attentionTold ?? "", reminders: member.reminders ?? 0, roundOwed: member.roundOwed ?? 0 }))
   };
 }
@@ -9188,7 +9248,7 @@ function plannerPrompt(goal, file, language, known = KNOWN_AGENTS) {
 var MAX_EVENTS = 400;
 var FOLD_MS = 9e4;
 var FOLDED = /* @__PURE__ */ new Set(["read", "deliver"]);
-var clip = (text2, max) => {
+var clip2 = (text2, max) => {
   const value = (text2 ?? "").replace(/\s+/g, " ").trim();
   return value.length <= max ? value : `${value.slice(0, max - 1).trimEnd()}…`;
 };
@@ -9221,18 +9281,18 @@ function traceRun(before, after, actor = "plugin") {
   for (const batch of after.batches ?? []) {
     const was = (prior.batches ?? []).find((entry) => entry.round === batch.round && entry.at === batch.at);
     if (!was) {
-      if (batch.followUp) add("split", "followup", "in", "lead", [], String(batch.round), clip(batch.title, 120));
-      else add("split", "split", "in", "lead", [], String(batch.round), clip(batch.title, 120));
-      if (batch.warnings.length) add("split", "warn", "in", "plugin", [], String(batch.round), clip(batch.warnings.join("; "), 200));
+      if (batch.followUp) add("split", "followup", "in", "lead", [], String(batch.round), clip2(batch.title, 120));
+      else add("split", "split", "in", "lead", [], String(batch.round), clip2(batch.title, 120));
+      if (batch.warnings.length) add("split", "warn", "in", "plugin", [], String(batch.round), clip2(batch.warnings.join("; "), 200));
     }
     if (batch.summaryAt && !was?.summaryAt) {
-      add("summary", "summarize", "in", "lead", [], String(batch.round), clip(batch.summary, 160));
+      add("summary", "summarize", "in", "lead", [], String(batch.round), clip2(batch.summary, 160));
       add("summary", "deliver", "out", "lead", ["user"], String(batch.round), "");
     }
   }
   if (!prior.brief && after.brief) {
-    if (after.brief.userConfirmation) add("brief", "confirm", "in", "user", [], "", clip(after.brief.userConfirmation, 160));
-    add("brief", "publish", "in", "lead", [], "", clip(after.brief.title, 120));
+    if (after.brief.userConfirmation) add("brief", "confirm", "in", "user", [], "", clip2(after.brief.userConfirmation, 160));
+    add("brief", "publish", "in", "lead", [], "", clip2(after.brief.title, 120));
   }
   for (const member of after.members) {
     const was = prior.members.find((entry) => entry.agentId === member.agentId);
@@ -9240,7 +9300,7 @@ function traceRun(before, after, actor = "plugin") {
     if (delegation && was?.state === "working" && member.state === "attention") add("contexts", "attention", "in", member.agentId, [], member.role);
     if (delegation && was?.state === "attention" && member.state === "working") add("contexts", "resume", "in", member.agentId, [], member.role);
     if (after.mode === "delegation" && was && (was.state === "working" || was.state === "attention") && (member.state === "done" || member.state === "failed")) {
-      add("reports", "report", "in", member.agentId, ["lead"], "", clip(member.result, 160));
+      add("reports", "report", "in", member.agentId, ["lead"], "", clip2(member.result, 160));
     }
     if (after.mode === "delegation" && was && !was.collected && member.collected && member.state !== "working") add("reports", "collect", "out", "lead", ["lead"], "", member.title);
     const read = was !== void 0 && member.readSeq > was.readSeq;
@@ -9252,7 +9312,7 @@ function traceRun(before, after, actor = "plugin") {
   else if (before && after.leadInboxSeq > prior.leadInboxSeq) add("board", "deliver", "out", "plugin", ["lead"], range(prior.leadInboxSeq, after.leadInboxSeq));
   const lastSeq = prior.posts.at(-1)?.seq ?? 0;
   for (const post of after.posts.filter((entry) => entry.seq > lastSeq)) {
-    add("board", "post", "in", post.author === "lead" ? "lead" : post.agentId, post.to, `#${post.seq}`, `${post.kind}: ${clip(post.text, 140)}`);
+    add("board", "post", "in", post.author === "lead" ? "lead" : post.agentId, post.to, `#${post.seq}`, `${post.kind}: ${clip2(post.text, 140)}`);
   }
   for (const task of after.tasks) traceTask(prior.tasks.find((entry) => entry.id === task.id), task, actor, add, delegation);
   const key2 = (claim2) => `${claim2.agentId}\0${claim2.path}`;
@@ -9269,6 +9329,7 @@ function traceRun(before, after, actor = "plugin") {
     add("board", "round", "out", actor, after.members.filter((member) => member.state === "working").map((member) => member.agentId), String(after.round));
   }
   if (before && prior.status === "active" && after.status === "closed") add(delegation ? "summary" : "tasks", "close", "in", actor);
+  events.push(...traceQuality(before, after));
   return events;
 }
 function traceTask(was, task, actor, emit, delegation = false) {
@@ -9278,36 +9339,36 @@ function traceTask(was, task, actor, emit, delegation = false) {
     if (action !== "done") emit("split", action, ...rest);
   };
   if (!was) {
-    add("tasks", "add", "in", actor === "plugin" && task.createdBy === "lead" ? "lead" : actor, [], id, clip(task.title, 100));
-    if (task.state === "doing" && task.owner) add("tasks", "assign", "out", actor, [task.owner], id, clip(task.title, 100));
+    add("tasks", "add", "in", actor === "plugin" && task.createdBy === "lead" ? "lead" : actor, [], id, clip2(task.title, 100));
+    if (task.state === "doing" && task.owner) add("tasks", "assign", "out", actor, [task.owner], id, clip2(task.title, 100));
     return;
   }
   if (was.state !== task.state) {
     if (was.state === "todo" && task.state === "doing" && task.owner) {
-      if (task.owner === actor && actor !== "plugin" && actor !== "lead") add("tasks", "claim", "out", task.owner, [task.owner], id, clip(task.title, 100));
-      else if (task.owner === "lead" || actor === "lead") add("tasks", "selfClaim", "out", task.owner === "lead" ? "lead" : actor, [task.owner], id, clip(task.title, 100));
-      else add("tasks", "assign", "out", actor, [task.owner], id, clip(task.title, 100));
+      if (task.owner === actor && actor !== "plugin" && actor !== "lead") add("tasks", "claim", "out", task.owner, [task.owner], id, clip2(task.title, 100));
+      else if (task.owner === "lead" || actor === "lead") add("tasks", "selfClaim", "out", task.owner === "lead" ? "lead" : actor, [task.owner], id, clip2(task.title, 100));
+      else add("tasks", "assign", "out", actor, [task.owner], id, clip2(task.title, 100));
     } else if (task.state === "done") {
-      add("tasks", "done", "in", was.owner ?? actor, [], id, clip(task.result, 140));
+      add("tasks", "done", "in", was.owner ?? actor, [], id, clip2(task.result, 140));
     } else if (was.state === "doing" && task.state === "todo") {
-      if (was.owner && (actor === was.owner || task.returnedBy === was.owner)) add("tasks", "release", "in", was.owner, [], id, clip(task.feedback, 120));
-      else add("tasks", "reassign", "in", actor, was.owner ? [was.owner] : [], id, clip(task.feedback, 120));
+      if (was.owner && (actor === was.owner || task.returnedBy === was.owner)) add("tasks", "release", "in", was.owner, [], id, clip2(task.feedback, 120));
+      else add("tasks", "reassign", "in", actor, was.owner ? [was.owner] : [], id, clip2(task.feedback, 120));
     } else if (was.state === "done" && task.state === "todo") {
-      add("tasks", "reject", "in", actor, [], id, clip(task.feedback, 140));
+      add("tasks", "reject", "in", actor, [], id, clip2(task.feedback, 140));
     } else if (task.state === "dropped") {
-      add("tasks", "drop", "in", actor, [], id, clip(task.result || task.title, 100));
+      add("tasks", "drop", "in", actor, [], id, clip2(task.result || task.title, 100));
     } else if (was.state === "dropped") {
-      add("tasks", "reopen", "in", actor, [], id, clip(task.title, 100));
+      add("tasks", "reopen", "in", actor, [], id, clip2(task.title, 100));
     }
   } else if (was.title !== task.title || was.detail !== task.detail || was.role !== task.role || was.deps.join() !== task.deps.join() || was.files.join() !== task.files.join()) {
-    add("tasks", "update", "in", actor, [], id, clip(task.title, 100));
+    add("tasks", "update", "in", actor, [], id, clip2(task.title, 100));
   }
   const plan = task.plan;
   const old = was.plan;
   if (plan) {
-    if (plan.status === "pending" && (!old || old.status !== "pending" || old.text !== plan.text)) add("plans", "submit", "in", task.owner ?? actor, [], id, clip(plan.text, 140));
-    if (old?.status === "pending" && plan.status === "approved") add("plans", "approve", "in", actor === "plugin" ? "lead" : actor, [], id, clip(plan.feedback, 120));
-    if (old?.status === "pending" && plan.status === "rejected") add("plans", "return", "in", actor === "plugin" ? "lead" : actor, [], id, clip(plan.feedback, 140));
+    if (plan.status === "pending" && (!old || old.status !== "pending" || old.text !== plan.text)) add("plans", "submit", "in", task.owner ?? actor, [], id, clip2(plan.text, 140));
+    if (old?.status === "pending" && plan.status === "approved") add("plans", "approve", "in", actor === "plugin" ? "lead" : actor, [], id, clip2(plan.feedback, 120));
+    if (old?.status === "pending" && plan.status === "rejected") add("plans", "return", "in", actor === "plugin" ? "lead" : actor, [], id, clip2(plan.feedback, 140));
   }
 }
 
@@ -12679,7 +12740,13 @@ function listenWhenFree(server, path, log, attempts = 60, delayMs = 1e3) {
     }
     const probe = connect(path);
     probe.once("connect", () => {
-      probe.destroy();
+      probe.end();
+      const drop = setTimeout(() => probe.destroy(), 1e3);
+      drop.unref?.();
+      probe.once("close", () => {
+        clearTimeout(drop);
+        probe.destroy();
+      });
       later();
     });
     probe.once("error", (error2) => {

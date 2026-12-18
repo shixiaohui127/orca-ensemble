@@ -89,8 +89,16 @@ export function listenWhenFree(server: Server, path: string, log: (message: stri
     }
     const probe = connect(path);
     probe.once("connect", () => {
-      // Still served (the earlier worker is still stopping).
-      probe.destroy();
+      // Still served (the earlier worker is still stopping). Half-close instead of destroying at once, so the peer
+      // reads a clean EOF rather than a connection reset, and drop the socket when the peer lets go (or soon after,
+      // so a peer that never closes can't keep the probe alive).
+      probe.end();
+      const drop = setTimeout(() => probe.destroy(), 1000);
+      drop.unref?.();
+      probe.once("close", () => {
+        clearTimeout(drop);
+        probe.destroy();
+      });
       later();
     });
     probe.once("error", (error: NodeJS.ErrnoException) => {

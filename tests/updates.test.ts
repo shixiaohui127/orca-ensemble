@@ -106,7 +106,10 @@ describe.skipIf(process.platform === "win32")("serving an earlier version's sock
   // peer then reads ECONNRESET instead of EOF, which real workers tolerate, so the toy servers ignore it too.
   const answering = (text: string) =>
     createServer((socket) => {
-      socket.on("error", () => undefined);
+      // Only the probe's reset is expected noise here; any other socket failure should fail the test loudly.
+      socket.on("error", (error: NodeJS.ErrnoException) => {
+        if (error.code !== "ECONNRESET") throw error;
+      });
       socket.end(text);
     });
   const listening = (server: Server) => new Promise<void>((resolve) => (server.listening ? resolve() : server.once("listening", () => resolve())));

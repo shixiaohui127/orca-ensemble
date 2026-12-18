@@ -1,0 +1,9 @@
+// Vitest Snapshot v1, https://vitest.dev/guide/snapshot.html
+
+exports[`traceQuality and the flow events > logs the quality events into the run's flow, in order, and snapshots them 1`] = `
+[
+  "gates:fail:in:plugin>:T1",
+  "gates:repair:in:plugin>:T1",
+  "gates:verify:in:plugin>:T1",
+]
+`;
