@@ -107,7 +107,7 @@ describe("resolveGates", () => {
     const gates = resolveGates(
       { gates: [TYPECHECK, TYPECHECK, TEST] },
       brief,
-      [{ id: "typecheck", kind: "command", command: "npm run -s typecheck", title: "Typecheck", required: true, source: "lead" }, { id: "lint", kind: "command", command: "npm run lint", title: "Lint", required: false, source: "lead" }],
+      [{ id: "typecheck", kind: "command", command: "npm run -s typecheck", title: "Typecheck", required: true, applies: { files: ["src/"] }, source: "team" }, { id: "lint", kind: "command", command: "npm run lint", title: "Lint", required: false, source: "lead" }],
     );
     expect(gates.map((gate) => gate.id)).toEqual(["typecheck", "test", "acceptance:1", "acceptance:2", "lint"]);
     expect(gates[0]?.kind === "command" && gates[0].command).toBe("npm run -s typecheck");
@@ -1175,5 +1175,66 @@ describe("round 3 QA: finish and scheduling stay fail-closed (B1/B2/B3)", () => 
     const gates = resolveGates({ gates: [{ id: "acceptance:1", kind: "command", command: "npm test", title: "T", required: true, source: "team" }] }, brief);
     expect(gates.map((gate) => gate.id)).toEqual(["acceptance:1", "acceptance:2", "acceptance:3"]);
     expect(gates.filter((gate) => gate.kind === "acceptance")).toHaveLength(2);
+  });
+});
+
+describe("round 4 QA: full gate identity and one waiver predicate (B1)", () => {
+  const waiver = { by: "user" as const, reason: "accepted", at: T0 };
+  const verified = () => ({ ...clean(gated(allDone())), round: 2 });
+
+  it("treats same-id redeclarations that differ in any semantic field as conflicts (B1)", () => {
+    const conflicting = (over: Partial<Omit<GateSpec, "kind">>) => resolveGates({ gates: [{ ...TYPECHECK, ...over } as GateSpec] }, null, [{ ...TYPECHECK }]);
+    expect(() => conflicting({ required: false })).toThrow(/conflicting/); // optional → required downgrade
+    expect(() => conflicting({ applies: { files: ["docs/"] } })).toThrow(/conflicting/);
+    expect(() => conflicting({ timeoutMs: 5_000 })).toThrow(/conflicting/);
+    expect(() => conflicting({ title: "Other" })).toThrow(/conflicting/);
+    expect(() => conflicting({ source: "lead" })).toThrow(/conflicting/);
+    // A required acceptance must not be downgraded to optional by a redeclaration.
+    const acceptance: GateSpec = { id: "acc", kind: "acceptance", title: "a", commandGateId: "c1", required: true, source: "team" };
+    expect(() =>
+      resolveGates(
+        { gates: [{ ...acceptance, required: false }, acceptance, { id: "c1", kind: "command", command: "x", title: "C1", required: true, source: "team" }] },
+        null,
+      ),
+    ).toThrow(/conflicting/);
+    // Redeclarations that are identical after normalization still dedupe.
+    expect(resolveGates({ gates: [{ ...TYPECHECK, timeoutMs: 5_000 }, { ...TYPECHECK, timeoutMs: 5_000 }] }, null).map((gate) => gate.id)).toEqual(["typecheck"]);
+  });
+
+  it("judges acceptance waivers with one predicate at finish and in the audit (B1)", () => {
+    // Direction 1 (QA probe): acceptance passed + bound command valid-waived →
+    // finish allows AND the audit passes with no bound-gate violation.
+    const boundWaived: Run = {
+      ...verified(),
+      quality: { ...verified().quality!, runs: verified().quality!.runs.map((entry) => (entry.id === "G1" ? { ...entry, state: "waived" as const, waiver } : entry)) },
+    };
+    expect(qualityBlocksFinish(boundWaived)).toBe(false);
+    expect(runFinished(boundWaived)).toBe(true);
+    const auditAllowed = auditDelivery(boundWaived, at(9));
+    expect(auditAllowed.verdict).toBe("pass");
+    expect(auditAllowed.gaps.join("\n")).not.toContain("bound command gate");
+    // Direction 2 (QA probe): acceptance valid-waived + bound command missing →
+    // finish blocks AND the audit fails with the same pair predicate.
+    const accWaived: Run = {
+      ...verified(),
+      quality: {
+        ...verified().quality!,
+        runs: verified().quality!.runs.filter((entry) => entry.id !== "G1").map((entry) => (entry.id === "G3" ? { ...entry, state: "waived" as const, waiver } : entry)),
+      },
+    };
+    expect(qualityBlocksFinish(accWaived)).toBe(true);
+    expect(runFinished(accWaived)).toBe(false);
+    const auditBlocked = auditDelivery(accWaived, at(9));
+    expect(auditBlocked.verdict).toBe("fail");
+    expect(auditBlocked.gaps.join("\n")).toContain("bound command gate typecheck has no valid result");
+  });
+
+  it("never finishes a gated run its own audit would fail (invariant)", () => {
+    const waiverize = (ids: string[]) => ({ ...verified(), quality: { ...verified().quality!, runs: verified().quality!.runs.map((entry) => (ids.includes(entry.id) ? { ...entry, state: "waived" as const, waiver } : entry)) } });
+    const satisfied: Run[] = [verified(), waiverize(["G1"]), waiverize(["G1", "G3"])];
+    for (const run of satisfied) {
+      expect(runFinished(run)).toBe(true);
+      expect(auditDelivery(run, at(9)).verdict).toBe("pass");
+    }
   });
 });

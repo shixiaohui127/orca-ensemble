@@ -337,12 +337,21 @@ export function resolveGates(
     if (input.kind === "command" && !input.command) return;
     // B3 (QA round 3): an id may only be reused by an identical declaration —
     // first-in-wins would silently drop a required gate, so conflicts throw.
+    // B1 (QA round 4): "identical" means the FULL semantic declaration — kind,
+    // command/binding, required, applies, timeout, title, source. A partial
+    // match would let a redeclaration silently downgrade a required gate.
     const existing = gates.find((gate) => gate.id === input.id);
     if (existing) {
+      const clampedTimeout = Math.min(Math.max(input.timeoutMs ?? DEFAULT_TIMEOUT_MS, 1), MAX_TIMEOUT_MS);
       const same =
         existing.kind === input.kind &&
         (input.kind !== "command" || existing.command === input.command) &&
-        (input.kind !== "acceptance" || existing.commandGateId === input.commandGateId);
+        (input.kind !== "acceptance" || existing.commandGateId === input.commandGateId) &&
+        (input.required !== false) === existing.required &&
+        clampedTimeout === existing.timeoutMs &&
+        JSON.stringify(input.applies ?? null) === JSON.stringify(existing.applies ?? null) &&
+        (input.title === undefined || input.title === existing.title) &&
+        (input.source === undefined || input.source === existing.source);
       if (!same) {
         throw new Error(`resolveGates: gate id "${input.id}" is declared twice with conflicting definitions (${existing.kind} vs ${input.kind})`);
       }
@@ -1058,12 +1067,20 @@ export function auditDelivery(run: Run, now: string): DeliveryAudit {
       violations.push(`acceptance "${gate.title}" (${gate.id}) hit an infra error`);
     } else if (record!.state === "failed" || record!.state === "invalid") violations.push(`acceptance "${gate.title}" (${gate.id}) ${record!.state}`);
     else if (record!.state === "waived" && !record!.waiver) violations.push(`acceptance "${gate.title}" (${gate.id}) was waived without a waiver`);
-    else if (record!.state === "passed") {
+    else {
+      // QA round 4 (B1): the acceptance's own record is satisfied (passed or a
+      // valid waiver) — its bound command must satisfy the SAME predicate, the
+      // one finish uses. No second, looser or stricter, rule.
       const command = latestRun(quality!.runs.filter((entry) => entry.gateId === bound.id), bound.id);
       const commandState: GateState | "missing" = command === undefined || !isTerminal(command) || command.state === "stale" ? "missing" : command.state;
       if (commandState === "missing") violations.push(`acceptance "${gate.title}" (${gate.id}): bound command gate ${bound.id} has no valid result`);
-      else if (command!.state === "waived" && !command!.waiver) violations.push(`acceptance "${gate.title}" (${gate.id}): bound command gate ${bound.id} was waived without a waiver`);
-      else if (command!.state !== "passed") violations.push(`acceptance "${gate.title}" (${gate.id}): bound command gate ${bound.id} is ${command!.state}`);
+      else if (!gateResultSatisfied(command!)) {
+        violations.push(
+          command!.state === "waived"
+            ? `acceptance "${gate.title}" (${gate.id}): bound command gate ${bound.id} was waived without a waiver`
+            : `acceptance "${gate.title}" (${gate.id}): bound command gate ${bound.id} is ${command!.state}`,
+        );
+      }
     }
   }
 
