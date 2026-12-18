@@ -1,7 +1,15 @@
 // The state of one collaboration run: the request the lead hands to members, the members working on it and, in team
 // mode, the shared board. Pure functions only, so the daemon handlers and the tests share them.
 import type { RunEvent } from "./flow";
-import { normalizeQuality, type RunQuality, type TaskVerification } from "./quality";
+import {
+  activeGateRuns,
+  gatesOn,
+  normalizeQuality,
+  pendingGates,
+  qualityBlocksFinish,
+  type RunQuality,
+  type TaskVerification,
+} from "./quality";
 import { LEGACY_MESSAGE_PREFIX, MODE_SPECS, PLUGIN_MESSAGE_PREFIX, type CollabMode, type PromptLanguage } from "./modes";
 
 export const POST_KINDS = ["brief", "update", "finding", "question", "answer", "done", "note"] as const;
@@ -373,9 +381,9 @@ export function roundComplete(run: Run): boolean {
   return run.members.length > 0 && !run.members.some(busy);
 }
 
-/** Every member finished the run's last round or batch and no open task is waiting for an idle member; a follow-up may still reopen it. */
+/** Every member finished the run's last round or batch and no open task is waiting for an idle member; a follow-up may still reopen it. Gated runs may not finish while quality is pending (§5.1 S1-a, M3). */
 export function runFinished(run: Run): boolean {
-  return roundComplete(run) && (run.mode === "delegation" || (run.round >= run.rounds && !dispatchPlan(run).length && !pendingPlans(run).length && !undeliveredVerdicts(run).length && !owingMembers(run).length));
+  return roundComplete(run) && !qualityBlocksFinish(run) && (run.mode === "delegation" || (run.round >= run.rounds && !dispatchPlan(run).length && !pendingPlans(run).length && !undeliveredVerdicts(run).length && !owingMembers(run).length));
 }
 
 export function workingMembers(run: Run): RunMember[] {
@@ -410,6 +418,8 @@ export function stalledTasks(run: Run): BoardTask[] {
 export type NextStep =
   | { kind: "none" }
   | { kind: "dispatch"; assignments: Assignment[] }
+  /** §3.5: quality gates are pending and no gate run is in flight — the plugin drives them. */
+  | { kind: "gates"; taskIds: string[] }
   | { kind: "verdicts"; taskIds: string[] }
   | { kind: "plans"; taskIds: string[] }
   | { kind: "next-round"; round: number }
@@ -442,6 +452,12 @@ export function nextStep(run: Run): NextStep {
   if (run.mode === "team") {
     const assignments = dispatchPlan(run);
     if (assignments.length) return { kind: "dispatch", assignments };
+    if (gatesOn(run)) {
+      // §3.5/§5.1 S1-a: while gates are pending the run can't advance — return the
+      // gates step once (no duplicates while a gate run is queued or running).
+      const gated = pendingGates(run);
+      if (gated.length && !activeGateRuns(run).length) return { kind: "gates", taskIds: gated.map((task) => task.id) };
+    }
     const verdicts = undeliveredVerdicts(run);
     const idleOwners = verdicts.filter((task) => memberOf(run, task.owner!)?.state === "done").map((task) => task.id);
     if (idleOwners.length) return { kind: "verdicts", taskIds: idleOwners };

@@ -2,8 +2,8 @@
 
 exports[`traceQuality and the flow events > logs the quality events into the run's flow, in order, and snapshots them 1`] = `
 [
-  "gates:fail:in:plugin>:T1",
-  "gates:repair:in:plugin>:T1",
-  "gates:verify:in:plugin>:T1",
+  "gates:fail:in:plugin>T1:T1",
+  "gates:repair:out:plugin>m1:T1",
+  "gates:verify:in:plugin>T1:T1",
 ]
 `;

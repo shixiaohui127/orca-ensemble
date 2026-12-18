@@ -1,141 +1,146 @@
-// The quality model of a run (S1, pure): which gates a delivery answers to, the results collected for them, the
-// verdict on a task's done declaration, and the fail-closed audit of the whole delivery. No IO and no runtime imports
-// — the plugin (S2+) feeds it gate results and evidence, the lead (S3) sets waivers and the repair budget, and the
-// dashboard (S4) reads the audit. Every function here is deterministic so the tests and the daemon share one semantics.
-import type { BoardTask, Brief, Run } from "./collab";
-import type { FlowAction, FlowParty, NewEvent, RunComponent } from "./flow";
+// Pure quality model for gated runs (S1) — no I/O, no clocks: every function
+// takes `now` or reads only from the run. Spec: plans §3, §5.1, §8; fixes from
+// the QA review of PR #2 at 6c6f740 (B1/B2/B3, H1–H5, M1/M2/M4, L1).
 
-/** Bumped whenever the quality model changes shape; runs on disk may still carry an older one. */
+import type { BoardTask, Run, TaskState } from "./collab";
+import type { NewEvent } from "./flow";
+
 export const QUALITY_VERSION = 1;
 
-/** What a gate checks: a command the plugin runs, a reviewer's verdict, or one line of the brief's acceptance list. */
 export const GATE_KINDS = ["command", "review", "acceptance"] as const;
 export type GateKind = (typeof GATE_KINDS)[number];
-
-/** Where a gate was agreed: the team's defaults, the brief's acceptance list, or the lead for this run. */
 export type GateSource = "team" | "brief" | "lead";
 
-/** Which tasks a gate covers; empty lists mean every role and every file. */
 export interface GateApplies {
   roles?: string[];
   files?: string[];
 }
 
-export interface GateSpec {
-  /** `build`, `typecheck`, `acceptance:1`, … unique within the run. */
+/** §3.2: acceptance gates carry the id of the command gate that produces their evidence. */
+export type GateSpec = {
   id: string;
-  kind: GateKind;
-  /** The command to run from the workspace root; required for kind "command". */
-  command?: string;
-  args?: string[];
-  cwd?: string;
-  /** Missing means DEFAULT_TIMEOUT_MS; anything past MAX_TIMEOUT_MS is clamped at resolveGates. */
+  title: string;
   timeoutMs?: number;
-  /** Failing this gate blocks the task's verification; false = the result is a warning the audit reports. */
-  required: boolean;
   applies?: GateApplies;
-  title?: string;
-  description?: string;
+  required: boolean;
   source: GateSource;
-}
+} & (
+  | { kind: "command"; command: string; commandGateId?: never }
+  | { kind: "review"; commandGateId?: never }
+  | { kind: "acceptance"; commandGateId: string; command?: never }
+);
 
-export type GateState = "queued" | "running" | "passed" | "failed" | "invalid" | "waived" | "stale" | "infra-error";
+export type GateState =
+  | "queued"
+  | "running"
+  | "passed"
+  | "failed"
+  | "invalid"
+  | "infra-error"
+  | "waived"
+  | "stale";
 
-export type FindingSeverity = "blocker" | "high" | "medium" | "low" | "info";
+export type FindingSeverity = "blocker" | "high" | "medium" | "low";
 
 export interface Finding {
   id: string;
   severity: FindingSeverity;
-  message: string;
-  /** A later result or repair addressed it; unresolved blocker/high findings keep the audit from passing. */
-  resolved?: boolean;
+  path?: string;
+  line?: number;
+  problem: string;
+  requiredFix?: string;
+  resolved: boolean;
 }
 
-/** One execution (or waiver) of a gate for one revision of one task. */
-export interface GateRun {
-  /** `G1`, `G2`, … in arrival order (by seq). */
-  id: string;
-  seq: number;
-  gateId: string;
-  /** The task whose revision was checked; null for run-level gates. */
-  taskId: string | null;
-  /** The task revision the result answers for; results for older revisions are stale. */
-  taskRevision: number;
-  /** Digest of the task state the result covers, when the plugin fences by content as well. */
-  digest?: string;
-  state: GateState;
-  startedAt: string;
-  finishedAt?: string;
-  /** Who produced the result: "plugin" for commands, the reviewer's agent id for reviews, "user" for waivers. */
-  by?: string;
-  exitCode?: number;
-  durationMs?: number;
-  summary?: string;
-  /** Evidence ids the result rests on (changed paths, log tail). */
-  evidence: string[];
-  findings: Finding[];
-  /** Who ran a review gate, for reviewer independence. */
-  agentId?: string;
-  independence?: ReviewerIndependence;
-}
+export type EvidenceKind =
+  | "gate-output"
+  | "artifact-digest"
+  | "changed-paths"
+  | "review"
+  | "waiver"
+  | "attestation";
 
-export type EvidenceKind = "changed-paths" | "log-tail" | "exit-code" | "notes";
-
-/** Proof collected while a gate ran: the changed paths, a log tail, an exit code, or free notes. */
 export interface Evidence {
   id: string;
   kind: EvidenceKind;
-  by: string;
-  at: string;
-  /** JSON for "changed-paths" (a string[]), plain text otherwise; tails are clipped to EVIDENCE_TAIL_BYTES. */
-  content: string;
+  gateRunId?: string;
+  taskId?: string;
+  taskRevision?: number;
+  path?: string;
+  sha256?: string;
+  size?: number;
+  content?: string;
+  /** Set when content lives on disk (tail only, see EVIDENCE_TAIL_BYTES). */
+  file?: string;
+  capturedAt: string;
+  capturedBy: string;
 }
 
-/** One repair round the lead approved on a task after its gates failed. */
+export type ReviewerIndependence = "ok" | "best-effort" | "unavailable";
+
+export interface GateRun {
+  seq: number;
+  id: string;
+  gateId: string;
+  kind: GateKind;
+  taskId: string | null;
+  taskRevision: number;
+  digest: string;
+  state: GateState;
+  by: string;
+  startedAt: string;
+  finishedAt?: string;
+  exitCode?: number;
+  durationMs?: number;
+  summary: string;
+  evidence: string[];
+  findings: Finding[];
+  waiver?: { by: "user"; reason: string; at: string };
+  independence?: ReviewerIndependence;
+}
+
 export interface RepairRecord {
   seq: number;
   taskId: string;
-  /** The task revision the repair works on; every done→repair round bumps the task's revision once. */
   revision: number;
   by: string;
   at: string;
   cause: { gateRunId?: string; findingIds: string[] };
 }
 
-/** The plugin's verdict on a task's latest done declaration; lives on the task, not the run. */
+export type TaskVerificationState =
+  | "pending"
+  | "passed"
+  | "failed"
+  | "needs-human"
+  | "stale"
+  | "waived";
+
 export interface TaskVerification {
-  state: "pending" | "passed" | "failed" | "needs-human" | "waived";
-  /** The revision these gate results answer for; each done→repair loop increments it once. */
+  state: TaskVerificationState;
   revision: number;
-  /** Ids of the gate results this verdict was computed from, oldest first. */
   gateRuns: string[];
-  /** Digest of the task state the verdict covers. */
   digest?: string;
-  at: string;
+  at?: string;
 }
 
-export type QualityStatus = "active" | "off" | "needs-human";
+export type QualityStatus = "off" | "active" | "needs-human" | "passed";
 
 export interface RepairBudget {
-  /** Repairs allowed per task after a failed gate; the team's config may set another max (default MAX_REPAIRS). */
   max: number;
   used: number;
 }
 
-/** The run's quality state: the gates agreed at creation and everything collected since. */
 export interface RunQuality {
   version: number;
-  status: QualityStatus;
+  outOfScope: string[];
+  allowedArtifacts: string[];
   gates: GateSpec[];
-  /** Newest last; past MAX_GATE_RUNS the oldest results drop off. */
   runs: GateRun[];
   evidence: Evidence[];
   repairs: RepairRecord[];
-  /** Paths the brief or the team took out of scope, snapshotted so audits don't depend on live config. */
-  outOfScope: string[];
-  /** Forbidden-zone paths the lead explicitly let artifacts into; protected zones can't be released. */
-  allowedArtifacts: string[];
   budget: RepairBudget;
+  status: QualityStatus;
   audit?: DeliveryAudit;
 }
 
@@ -149,475 +154,907 @@ export interface QualityScope {
 
 export interface DeliveryAudit {
   at: string;
+  by: "plugin";
   verdict: "pass" | "fail" | "needs-human";
-  tasks: { id: string; state: string; verification: string; covered: boolean }[];
+  tasks: { id: string; state: TaskState; verification: TaskVerification["state"]; covered: boolean; gaps: string[] }[];
   coverage: { criterion: string; gateId: string; state: GateState | "missing" }[];
   changedPaths: { path: string; classification: PathClass }[];
+  /** Paths that block the audit: forbidden, or out-of-scope without an allowlisting pattern. */
   forbidden: string[];
-  findings: { id: string; gateId: string; severity: FindingSeverity; resolved: boolean }[];
+  /** Unresolved findings across all gate records, by severity. */
+  findings: { blocker: number; high: number; medium: number; low: number };
   gaps: string[];
 }
 
-/** Structural shape of the team's gate config; the zod wiring around it lands with the plugin (S2). */
 export interface TeamQualityConfig {
-  gates?: GateSpec[];
+  enabled?: boolean;
   outOfScope?: string[];
   allowedArtifacts?: string[];
+  gates?: GateSpec[];
+  /** Repair budget ceiling for this team; MAX_REPAIRS is only the default (M2). */
+  maxRepairs?: number;
 }
 
-export type ReviewerIndependence = "ok" | "best-effort" | "unavailable";
-
-/** A gate result the plugin (or a waived review) reports back. */
 export interface GateResultInput {
-  /** Complete this queued/running record instead of matching by (gate, task, revision). */
   id?: string;
   gateId: string;
   taskId: string | null;
   taskRevision: number;
   digest?: string;
   state: Exclude<GateState, "queued" | "running">;
+  /** Executor identity: "plugin", a reviewer agent id, or "user" for waivers. */
   by?: string;
   exitCode?: number;
   durationMs?: number;
   summary?: string;
-  evidence?: string[];
+  evidence?: Evidence[];
   findings?: Finding[];
-  agentId?: string;
   independence?: ReviewerIndependence;
-  /** The plugin's arrival order; a repeat of an already-recorded seq is a no-op. */
   seq?: number;
 }
 
 export type GateRejection = "stale" | "unknown" | "not-running";
 
-/** Repairs allowed per task after a failed gate. */
 export const MAX_REPAIRS = 3;
 export const DEFAULT_TIMEOUT_MS = 120_000;
 export const MAX_TIMEOUT_MS = 600_000;
-/** Gate results and evidence a run keeps; older entries drop off. */
 export const MAX_GATE_RUNS = 300;
 export const MAX_EVIDENCE = 500;
 export const EVIDENCE_TAIL_BYTES = 65_536;
-/** Zones nothing may write into and no config may release: VCS and harness state, env files, secrets. */
-export const PROTECTED_FORBIDDEN = [".git/", ".orca/", ".agents/runs/", ".env*", "secrets/", "*.key", "*.pem"] as const;
-/** Zones gated off by default; the lead's allowedArtifacts may release them (plan: node_modules, dist, build, out, coverage). */
-export const DEFAULT_FORBIDDEN = ["node_modules/", "dist/", "build/", "out/", "coverage/"] as const;
 
-const clip = (text: string, max: number) => (text.length <= max ? text : `${text.slice(0, max - 1).trimEnd()}…`);
+const PROTECTED_PATTERNS = [".git/", ".orca/", ".agents/runs/", ".env*", "secrets/", "*.key", "*.pem"];
+export const PROTECTED_FORBIDDEN = PROTECTED_PATTERNS;
+const RELEASABLE_DEFAULTS = ["node_modules/", "dist/", "build/", "out/", "coverage/"];
+export const DEFAULT_FORBIDDEN = [...PROTECTED_PATTERNS, ...RELEASABLE_DEFAULTS];
 
-const normalizePath = (path: string) => path.replace(/\\/g, "/").replace(/\/+/g, "/").replace(/^\.\//, "").replace(/\/$/, "");
+// ---------------------------------------------------------------------------
+// Path matching (M4): every pattern matches at ANY depth — a pattern's segment
+// list must equal a window of the path's segments, so ".env*" hits "config/.env"
+// and "*.key" hits "config/server.key". A trailing "/" makes the pattern a zone:
+// that directory and everything below it, at any depth. "x/**" behaves like "x/".
+// ---------------------------------------------------------------------------
 
-/** A pattern with `*` compiles to a matcher (stars never cross a `/`), anything else matches as a path prefix. */
-const compilePattern = (pattern: string): RegExp | string => {
-  const value = normalizePath(pattern);
-  if (!value.includes("*")) return value;
-  const source = value.split("*").map((part) => part.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("[^/]*");
-  return new RegExp(`^${source}$`);
+const SEG_MATCHERS = new Map<string, RegExp>();
+const segmentMatcher = (segment: string): RegExp => {
+  let re = SEG_MATCHERS.get(segment);
+  if (!re) {
+    const source = segment
+      .split("*")
+      .map((part) => part.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"))
+      .join("[^/]*");
+    re = new RegExp(`^${source}$`);
+    SEG_MATCHERS.set(segment, re);
+  }
+  return re;
 };
 
-const matchPath = (pattern: string, path: string): boolean => {
-  const compiled = compilePattern(pattern);
-  const value = normalizePath(path);
-  if (compiled instanceof RegExp) return compiled.test(value);
-  return value === compiled || value.startsWith(`${compiled}/`);
+const segmentsOf = (value: string): string[] =>
+  value.replace(/\\/g, "/").replace(/^\.\//, "").split("/").filter((part) => part.length > 0);
+
+const windowsMatch = (pattern: string[], segments: string[]): boolean =>
+  segments.some((_, at) => pattern.every((part, index) => segmentMatcher(part).test(segments[at + index] ?? "\u0000")));
+
+export const matchPath = (pattern: string, path: string): boolean => {
+  const body = pattern.replace(/\\/g, "/").replace(/^\.\//, "").replace(/^\*\*\//, "").replace(/\/+$/, "");
+  const parts = body.split("/").filter((part) => part.length > 0);
+  const segments = segmentsOf(path);
+  if (parts.length === 0) return false;
+  return windowsMatch(parts, segments);
 };
 
-/** True when the two path sets touch at all (gate → task applicability, reviewer independence). */
-const pathsOverlap = (a: readonly string[], b: readonly string[]): boolean =>
-  a.length === 0 || b.length === 0 ? true : a.some((x) => b.some((y) => matchPath(x, y) || matchPath(y, x)));
+const matchAny = (patterns: string[], path: string): boolean => patterns.some((pattern) => matchPath(pattern, path));
 
-/** True when every required path is covered: changed `src/` covers a required `src/a.ts`. */
-export function covers(changedPaths: readonly string[], required: readonly string[]): boolean {
-  return required.every((file) => changedPaths.some((path) => matchPath(path, file) || matchPath(file, path)));
+/** §3.3: true when every required file is matched by some reported changed path (superset). */
+export function covers(changedPaths: string[], required: string[]): boolean {
+  return required.every((file) => changedPaths.some((path) => matchPath(file, path) || matchPath(path, file)));
 }
 
-const isIllegal = (path: string): boolean => {
-  const value = normalizePath(path);
-  return value.startsWith("/") || value.startsWith("//") || /^[A-Za-z]:/.test(value) || value.split("/").includes("..");
-};
+const pathsOverlap = (a: string[], b: string[]): boolean =>
+  a.some((x) => b.some((y) => matchPath(x, y) || matchPath(y, x)));
+
+const isIllegal = (path: string): boolean =>
+  path.length === 0 ||
+  path.includes("\\0") ||
+  path.startsWith("/") ||
+  /^[A-Za-z]:/.test(path) ||
+  segmentsOf(path).includes("..");
+
+// ---------------------------------------------------------------------------
+// Scope
+// ---------------------------------------------------------------------------
+
+/** The team's releasable patterns, for audit-time decisions only. */
+export function allowedArtifactsOf(run: Run): string[] {
+  return run.quality?.allowedArtifacts ?? [];
+}
+
+/** Protected zones: never releasable, audit fails on any hit (fail-closed). */
+export function protectedOf(run: Run): string[] {
+  return PROTECTED_FORBIDDEN;
+}
 
 /**
- * Where a changed path stands against a task's scope. Priority (fail-closed): illegal > forbidden > out-of-scope >
- * in-scope. A task with no declared files covers the whole workspace; a forbidden pattern is a zone, so an artifact
- * ("dist/report.js") matches its zone pattern ("dist/") too.
+ * Releasable forbidden patterns: the protected set plus the default build
+ * zones, minus any pattern the team allowlisted (allowedArtifacts can release
+ * dist/build/out/coverage and extra out-of-scope paths, §8-4 — never the
+ * protected set). Forbidden wins over out-of-scope.
  */
-export function classifyPath(path: string, scope: QualityScope): PathClass {
-  if (isIllegal(path)) return "illegal";
-  if (scope.forbidden.some((pattern) => matchPath(pattern, path) || matchPath(path, pattern))) return "forbidden";
-  if (scope.outOfScope.some((pattern) => matchPath(pattern, path))) return "out-of-scope";
-  if (scope.inScope.length === 0 || scope.inScope.some((pattern) => matchPath(pattern, path))) return "in-scope";
-  return "out-of-scope";
-}
-
-/** The run's forbidden zones: the defaults plus the protected set, minus what allowedArtifacts may release. */
 export function forbiddenOf(run: Run): string[] {
-  const allowed = run.quality?.allowedArtifacts ?? [];
-  const releasable = (pattern: string) =>
-    !PROTECTED_FORBIDDEN.some((kept) => matchPath(kept, pattern) || matchPath(pattern, kept)) &&
-    allowed.some((artifact) => matchPath(artifact, pattern) || matchPath(pattern, artifact));
-  return [...DEFAULT_FORBIDDEN, ...PROTECTED_FORBIDDEN].filter((pattern) => !releasable(pattern));
+  const quality = run.quality;
+  const released = quality?.allowedArtifacts ?? [];
+  const releasable = (pattern: string): boolean =>
+    !PROTECTED_FORBIDDEN.some((p) => matchPath(pattern, p) || matchPath(p, pattern)) &&
+    released.some((p) => matchPath(p, pattern) || matchPath(pattern, p));
+  const defaults = [...PROTECTED_FORBIDDEN, ...RELEASABLE_DEFAULTS].filter((pattern) => !releasable(pattern));
+  return defaults;
 }
 
-/**
- * A task's scope, derived fresh on every call: nothing is copied into the run, so a repair that grows the brief's
- * out-of-scope list (or an allowed artifact the lead released) is picked up on the next audit.
- */
 export function scopeOf(run: Run, task: BoardTask): QualityScope {
+  const quality = run.quality;
   return {
-    inScope: [...new Set(task.files)],
-    outOfScope: [...new Set([...(run.brief?.outOfScope ?? []), ...(run.quality?.outOfScope ?? [])])],
+    inScope: task.files,
+    outOfScope: [...new Set([...(run.brief?.outOfScope ?? []), ...(quality?.outOfScope ?? [])])],
     forbidden: forbiddenOf(run),
   };
 }
 
+export function classifyPath(path: string, scope: QualityScope): PathClass {
+  if (isIllegal(path)) return "illegal";
+  if (matchAny(scope.forbidden, path)) return "forbidden";
+  if (matchAny(scope.outOfScope, path)) return "out-of-scope";
+  // A task (or the audit's union of task files) confines what may change:
+  // anything outside it is out of scope unless a list or release says otherwise.
+  if (scope.inScope.length > 0 && !matchAny(scope.inScope, path)) return "out-of-scope";
+  return "in-scope";
+}
+
+// ---------------------------------------------------------------------------
+// Gate resolution
+// ---------------------------------------------------------------------------
+
+const clip = (text: string, max = 120): string => (text.length > max ? `${text.slice(0, max - 1)}…` : text);
+
 /**
- * The gates a run answers to: the team's config, one per line of the brief's acceptance list (`acceptance:1`, …), and
- * whatever the lead adds. Gates with no command (for kind "command") or an empty id are dropped; ids are unique, first
- * one wins; timeouts are clamped into [1, MAX_TIMEOUT_MS]. The lead's `proposed` gates are assumed confirmed.
+ * Builds the effective gate set: team gates first, then one acceptance gate
+ * per brief acceptance line (bound to the first command gate — dropped when
+ * the run has none), then lead-proposed additions. First spec for an id wins.
  */
-export function resolveGates(team: TeamQualityConfig, brief: Brief | null, proposed: readonly GateSpec[] = []): GateSpec[] {
+export function resolveGates(
+  team: TeamQualityConfig | undefined,
+  brief: { title: string; goal: string; acceptance: string[] } | null,
+  proposed: GateSpec[] = [],
+): GateSpec[] {
   const gates: GateSpec[] = [];
-  const seen = new Set<string>();
-  const add = (spec: GateSpec, source: GateSource) => {
-    const id = typeof spec?.id === "string" ? spec.id.trim() : "";
-    if (!id || seen.has(id) || !(GATE_KINDS as readonly string[]).includes(spec?.kind)) return;
-    if (spec.kind === "command" && !(typeof spec.command === "string" && spec.command.trim())) return;
-    const gate: GateSpec = { ...spec, id, kind: spec.kind, required: spec.required !== false, source };
-    if (typeof gate.timeoutMs === "number" && Number.isFinite(gate.timeoutMs)) gate.timeoutMs = Math.min(Math.max(Math.round(gate.timeoutMs), 1), MAX_TIMEOUT_MS);
-    else delete gate.timeoutMs;
-    gates.push(gate);
-    seen.add(id);
+  const add = (input: GateSpec): void => {
+    if (!input?.id || !input.kind) return;
+    if (gates.some((gate) => gate.id === input.id)) return;
+    if (input.kind === "command" && !input.command) return;
+    if (input.kind === "acceptance" && !gates.some((gate) => gate.id === input.commandGateId && gate.kind === "command")) return;
+    gates.push({
+      ...input,
+      title: input.title?.trim() ? clip(input.title) : clip(input.id),
+      required: input.required !== false,
+      timeoutMs: Math.min(Math.max(input.timeoutMs ?? DEFAULT_TIMEOUT_MS, 1), MAX_TIMEOUT_MS),
+    });
   };
-  for (const gate of team.gates ?? []) add(gate, "team");
-  brief?.acceptance.forEach((criterion, index) =>
-    add({ id: `acceptance:${index + 1}`, kind: "acceptance", required: true, title: clip(criterion.trim(), 120), description: criterion, source: "brief" }, "brief"),
-  );
-  for (const gate of proposed) add(gate, "lead");
+  for (const gate of team?.gates ?? []) add(gate);
+  const commands = () => gates.filter((gate) => gate.kind === "command");
+  const lineGates = (brief?.acceptance ?? []).map((line, index) => ({
+    id: `acceptance:${index + 1}`,
+    kind: "acceptance" as const,
+    title: clip(line),
+    commandGateId: "",
+    required: true,
+    source: "brief" as const,
+  }));
+  for (const gate of lineGates) {
+    const bound = commands()[0];
+    if (!bound) break;
+    add({ ...gate, commandGateId: bound.id });
+  }
+  for (const gate of proposed) {
+    if (gate.kind === "acceptance") {
+      const bound = commands()[0];
+      if (!bound) continue;
+      add({ ...gate, commandGateId: bound.id, source: gate.source ?? "lead" } as GateSpec);
+    } else {
+      add(gate);
+    }
+  }
   return gates;
 }
 
-/** Gates are on for this run: a quality model exists and the user hasn't switched it off. */
-export function gatesOn(run: Run): boolean {
-  return run.quality !== undefined && run.quality.status !== "off";
-}
+export const maxRepairsOf = (team?: TeamQualityConfig): number => Math.max(0, team?.maxRepairs ?? MAX_REPAIRS);
 
-/** Whether the gate covers the task at all; acceptance gates are run-level and never gate a single task. */
+export const gatesOn = (run: Run): boolean => run.quality !== undefined && run.quality.status !== "off";
+
 export function gateApplies(gate: GateSpec, task: BoardTask): boolean {
-  if (gate.kind === "acceptance") return false;
   const applies = gate.applies;
-  if (applies?.roles?.length && (task.role === null || !applies.roles.includes(task.role))) return false;
-  if (applies?.files?.length && !pathsOverlap(applies.files, task.files)) return false;
-  return true;
+  if (!applies) return true;
+  const fileHit = !applies.files?.length || pathsOverlap(applies.files, task.files);
+  const roleHit = !applies.roles?.length || (task.role !== null && applies.roles.includes(task.role));
+  return fileHit && roleHit;
 }
 
-/** Tasks declared done whose gates haven't verified them yet; empty when the run has no quality model. */
-export function pendingGates(run: Run): string[] {
-  if (!gatesOn(run)) return [];
-  return run.tasks
-    .filter((task) => task.state === "done" && (task.verification === undefined || task.verification.state === "pending"))
-    .map((task) => task.id);
+// ---------------------------------------------------------------------------
+// Records: ordering, fencing, recomputation (B3, B1, H5)
+// ---------------------------------------------------------------------------
+
+/**
+ * B3: gate seq numbers are the authoritative order inside the fence — wall
+ * timestamps are only the tie-breaker, never the primary sort.
+ */
+export const byArrival = (a: GateRun, b: GateRun): number =>
+  a.seq - b.seq || (a.finishedAt ?? a.startedAt).localeCompare(b.finishedAt ?? b.startedAt);
+
+const bySeq = (a: GateRun, b: GateRun): number => a.seq - b.seq;
+const isTerminal = (record: GateRun): boolean => !["queued", "running"].includes(record.state);
+const latestRun = (records: GateRun[], gateId: string): GateRun | undefined =>
+  records.filter((record) => record.gateId === gateId).sort(byArrival).at(-1);
+
+export function activeGateRuns(run: Run): GateRun[] {
+  return gatesOn(run) ? run.quality!.runs.filter((record) => !isTerminal(record)) : [];
 }
 
-const isTerminal = (record: GateRun): boolean => record.state !== "queued" && record.state !== "running";
+export const maxSeq = (records: GateRun[]): number => records.reduce((seq, record) => Math.max(seq, record.seq), 0);
 
-const byArrival = (a: GateRun, b: GateRun): number => (a.finishedAt ?? a.startedAt).localeCompare(b.finishedAt ?? b.startedAt) || a.seq - b.seq;
+/** The task's fence (verification.revision + digest), or an empty one. */
+const fenceOf = (task: BoardTask): { revision: number; digest?: string; gateRuns: string[] } => ({
+  revision: task.verification?.revision ?? 0,
+  digest: task.verification?.digest,
+  gateRuns: task.verification?.gateRuns ?? [],
+});
 
-const latestRun = (runs: readonly GateRun[], gateId: string): GateRun | undefined =>
-  runs.filter((entry) => entry.gateId === gateId).sort(byArrival).at(-1);
-
-/** Gate results left over from an earlier revision of the task; the plugin re-runs those gates instead of trusting them. */
+/** Records that do not belong to the task's current fence, by revision/digest — never by time. */
 export function staleRuns(run: Run, taskId: string): GateRun[] {
-  if (!gatesOn(run)) return [];
   const task = run.tasks.find((entry) => entry.id === taskId);
-  const verification = task?.verification;
-  if (!task || !verification) return [];
-  return (run.quality?.runs ?? []).filter(
+  if (!task || !run.quality) return [];
+  const fence = fenceOf(task);
+  return run.quality.runs.filter(
     (entry) =>
       entry.taskId === taskId &&
-      (entry.taskRevision < verification.revision ||
-        (entry.digest !== undefined && verification.digest !== undefined && entry.digest !== verification.digest)),
+      (entry.taskRevision < fence.revision ||
+        (fence.digest !== undefined && fence.digest !== "" && entry.digest !== "" && entry.digest !== fence.digest)),
   );
 }
 
-/** Verifies a task from its gate records: newest record per applicable gate wins. */
-function recomputeVerification(task: BoardTask, quality: RunQuality, now: string): TaskVerification {
-  const revision = task.verification?.revision ?? 0;
-  const records = quality.runs.filter((entry) => isTerminal(entry) && entry.taskId === task.id && entry.taskRevision === revision);
-  const applicable = quality.gates.filter((gate) => gateApplies(gate, task));
-  const required = applicable.filter((gate) => gate.required).map((gate) => ({ gate, record: latestRun(records, gate.id) }));
-  const infra = applicable.some((gate) => latestRun(records, gate.id)?.state === "infra-error");
-  const failed = required.some(({ record }) => record !== undefined && (record.state === "failed" || record.state === "invalid"));
-  const passed = required.length > 0 && required.every(({ record }) => record !== undefined && (record.state === "passed" || record.state === "waived"));
+/** Evidence entries attached to a gate record, parsed from their captured JSON. */
+function evidenceEntries(run: Run, record: GateRun): { paths: string[] | null } {
+  const quality = run.quality!;
+  const paths: string[] = [];
+  for (const id of record.evidence) {
+    const entry = quality.evidence.find((evidence) => evidence.id === id);
+    if (!entry || entry.kind !== "changed-paths") continue;
+    try {
+      const parsed: unknown = JSON.parse(entry.content ?? "");
+      if (!Array.isArray(parsed) || parsed.some((item) => typeof item !== "string")) return { paths: null };
+      paths.push(...(parsed as string[]));
+    } catch {
+      return { paths: null };
+    }
+  }
+  return { paths };
+}
+
+/**
+ * H1/S1-e: what a review of this task must have covered — the task files plus
+ * every changed-path capture recorded for the task across revisions (union).
+ */
+function reviewRequirement(run: Run, task: BoardTask): string[] {
+  const quality = run.quality;
+  if (!quality) return [...task.files];
+  const required = new Set(task.files);
+  // Only non-review records may grow the requirement: a review's own capture must
+  // never count as coverage of itself (that would make the superset check vacuous).
+  const fromRuns = new Set(
+    quality.runs.filter((entry) => entry.taskId === task.id && entry.kind !== "review").flatMap((entry) => entry.evidence),
+  );
+  for (const entry of quality.evidence) {
+    if (!fromRuns.has(entry.id) || entry.kind !== "changed-paths") continue;
+    try {
+      const parsed: unknown = JSON.parse(entry.content ?? "");
+      if (Array.isArray(parsed)) for (const item of parsed) if (typeof item === "string") required.add(item);
+    } catch {
+      // malformed captures are flagged by the audit, not silently dropped
+    }
+  }
+  return [...required];
+}
+
+function reviewCovers(run: Run, record: GateRun, task: BoardTask): { ok: boolean; gaps: string[] } {
+  const requirement = reviewRequirement(run, task);
+  const { paths } = evidenceEntries(run, record);
+  if (paths === null) return { ok: false, gaps: [`${record.id}: changed-paths evidence is malformed`] };
+  if (paths.length === 0) return { ok: false, gaps: [`${record.id}: review captured no changed paths`] };
+  const uncovered = requirement.filter((file) => !covers(paths, [file]));
   return {
-    state: infra ? "needs-human" : failed ? "failed" : passed ? "passed" : "pending",
-    revision,
+    ok: uncovered.length === 0,
+    gaps: uncovered.map((file) => `${record.id} did not cover ${file}`),
+  };
+}
+
+/**
+ * B1: a task's verification state is always recomputed from the gate records
+ * at its fence (revision + digest). `task.verification.state` is display only
+ * — nothing may trust it.
+ */
+export function verificationOf(run: Run, task: BoardTask): TaskVerification["state"] {
+  if (!gatesOn(run)) return task.verification?.state ?? "pending";
+  const quality = run.quality!;
+  const v = task.verification;
+  // Referenced records that no longer exist make the verification uncheckable.
+  if (v && v.gateRuns.length > 0 && v.gateRuns.some((id) => !quality.runs.some((record) => record.id === id))) return "stale";
+  const fence = fenceOf(task);
+  const records = quality.runs.filter(
+    (entry) =>
+      isTerminal(entry) &&
+      entry.taskId === task.id &&
+      entry.taskRevision === fence.revision &&
+      (fence.digest === undefined || fence.digest === "" || entry.digest === "" || entry.digest === fence.digest),
+  );
+  const applicable = quality.gates.filter((gate) => gate.kind !== "acceptance" && gateApplies(gate, task));
+  const required = applicable.filter((gate) => gate.required);
+  if (required.length === 0) return v?.state === "waived" ? "waived" : "passed";
+  let worst = 0; // 0 passed, 1 pending, 2 failed, 3 needs-human
+  for (const gate of required) {
+    const record = latestRun(records, gate.id);
+    let rank: number;
+    if (record === undefined || record.state === "stale") rank = 1;
+    else if (record.state === "infra-error") rank = 3;
+    else if (record.state === "failed" || record.state === "invalid") rank = 2;
+    else if (record.state === "passed" && gate.kind === "review") rank = reviewCovers(run, record, task).ok ? 0 : 2;
+    else rank = record.state === "passed" || record.state === "waived" ? 0 : 1;
+    worst = Math.max(worst, rank);
+  }
+  return (["passed", "pending", "failed", "needs-human"] as const)[worst];
+}
+
+export function pendingGates(run: Run): BoardTask[] {
+  if (!gatesOn(run)) return [];
+  return run.tasks.filter((task) => {
+    if (task.state !== "done") return false;
+    const state = verificationOf(run, task);
+    return state !== "passed" && state !== "waived";
+  });
+}
+
+export const qualityBlocksFinish = (run: Run): boolean =>
+  gatesOn(run) && (pendingGates(run).length > 0 || run.quality!.status === "needs-human");
+
+/** Recompute and persist the display verification for one task from its records. */
+function recomputeVerification(run: Run, task: BoardTask, now: string): TaskVerification {
+  const v = task.verification;
+  const fence = fenceOf(task);
+  const quality = run.quality!;
+  const records = quality.runs.filter(
+    (entry) => isTerminal(entry) && entry.taskId === task.id && entry.taskRevision === fence.revision,
+  );
+  const state = verificationOf(run, task);
+  return {
+    state,
+    revision: fence.revision,
     gateRuns: [...records].sort(byArrival).map((entry) => entry.id),
-    digest: task.verification?.digest,
+    digest: v?.digest,
     at: now,
   };
 }
 
-/**
- * Records a gate result (S1 pure core of the plugin's `gates.apply`): fences by task revision and digest, dedupes by
- * seq, completes the queued/running record the result belongs to (or appends one), recomputes the task's verification,
- * and flips the run to "needs-human" on infra errors. Rejections: "unknown" (no quality model or no such gate),
- * "stale" (an older revision or a digest mismatch), "not-running" (nothing open matches). Never throws.
- */
+// ---------------------------------------------------------------------------
+// Gate results (H5: ids unique across gates; idempotent replays stay silent)
+// ---------------------------------------------------------------------------
+
+function openRecord(quality: RunQuality, input: GateResultInput): GateRun | undefined {
+  if (!input.id) return undefined;
+  const record = quality.runs.find((entry) => entry.id === input.id);
+  if (!record || isTerminal(record)) return undefined;
+  if (record.gateId !== input.gateId || record.taskId !== input.taskId || record.taskRevision !== input.taskRevision) {
+    return undefined;
+  }
+  return record;
+}
+
 export function applyGateResult(run: Run, input: GateResultInput, now: string): { run: Run; rejected?: GateRejection } {
+  if (!run.quality || !gatesOn(run)) return { run, rejected: "unknown" };
   const quality = run.quality;
-  const gate = quality?.gates.find((entry) => entry.id === input.gateId);
-  if (!quality || !gate) return { run, rejected: "unknown" };
+  const gate = quality.gates.find((entry) => entry.id === input.gateId);
+  if (!gate) return { run, rejected: "unknown" };
   const task = input.taskId === null ? undefined : run.tasks.find((entry) => entry.id === input.taskId);
-  if (task && input.taskRevision < (task.verification?.revision ?? 0)) return { run, rejected: "stale" };
-  if (task && input.digest !== undefined && task.verification?.digest !== undefined && input.digest !== task.verification.digest) return { run, rejected: "stale" };
+  if (input.taskId !== null && !task) return { run, rejected: "unknown" };
+  const fence = fenceOf(task ?? ({ verification: undefined } as BoardTask));
+  if (input.taskRevision < fence.revision) return { run, rejected: "stale" };
+  if (
+    fence.digest !== undefined &&
+    fence.digest !== "" &&
+    input.digest !== undefined &&
+    input.digest !== "" &&
+    input.digest !== fence.digest
+  ) {
+    return { run, rejected: "stale" };
+  }
 
-  const finish = (record: GateRun): GateRun => ({
-    ...record,
-    state: input.state,
-    finishedAt: now,
-    exitCode: input.exitCode ?? record.exitCode,
-    durationMs: input.durationMs ?? record.durationMs,
-    summary: input.summary ?? record.summary,
-    evidence: input.evidence ?? record.evidence,
-    findings: input.findings ?? record.findings,
-    digest: input.digest ?? record.digest,
-    by: input.by ?? record.by ?? "plugin",
-    agentId: input.agentId ?? record.agentId,
-    independence: input.independence ?? record.independence,
-  });
-
-  let runs = quality.runs;
-  if (input.id !== undefined) {
-    const index = runs.findIndex((entry) => entry.id === input.id);
-    if (index < 0) return { run, rejected: "not-running" };
-    const record = runs[index]!;
-    if (isTerminal(record)) return { run }; // an already-recorded result repeats for free
-    if (record.gateId !== input.gateId || record.taskId !== input.taskId || record.taskRevision !== input.taskRevision) return { run, rejected: "not-running" };
-    runs = runs.map((entry, at) => (at === index ? finish(record) : entry));
+  const runs = [...quality.runs];
+  const existing = openRecord(quality, input);
+  if (existing) {
+    const at = runs.findIndex((entry) => entry.id === existing.id);
+    runs[at] = {
+      ...existing,
+      state: input.state,
+      by: input.by ?? existing.by,
+      finishedAt: now,
+      exitCode: input.exitCode,
+      durationMs: input.durationMs,
+      digest: input.digest ?? existing.digest,
+      summary: input.summary ?? existing.summary,
+      evidence: [...new Set([...existing.evidence, ...(input.evidence ?? []).map((entry) => entry.id)])],
+      findings: input.findings ?? existing.findings,
+      independence: input.independence ?? existing.independence,
+      waiver:
+        input.state === "waived"
+          ? { by: input.by === "user" ? "user" : existing.waiver?.by ?? "user", reason: input.summary ?? "", at: now }
+          : existing.waiver,
+    };
+  } else if (input.id) {
+    // An explicit id names an opened record; with none open the result is rejected.
+    return { run, rejected: "not-running" };
   } else {
-    const open = runs.findIndex((entry) => !isTerminal(entry) && entry.gateId === input.gateId && entry.taskId === input.taskId && entry.taskRevision === input.taskRevision);
-    if (open >= 0) {
-      runs = runs.map((entry, at) => (at === open ? finish(runs[open]!) : entry));
-    } else {
-      const seq = input.seq ?? Math.max(0, ...runs.map((entry) => entry.seq)) + 1;
-      if (runs.some((entry) => isTerminal(entry) && entry.gateId === input.gateId && entry.taskId === input.taskId && entry.taskRevision === input.taskRevision && entry.seq === seq)) return { run };
-      const record: GateRun = {
-        id: `G${seq}`,
-        seq,
-        gateId: input.gateId,
-        taskId: input.taskId,
-        taskRevision: input.taskRevision,
-        digest: input.digest,
-        state: input.state,
-        startedAt: now,
-        finishedAt: now,
-        by: input.by ?? "plugin",
-        exitCode: input.exitCode,
-        durationMs: input.durationMs,
-        summary: input.summary,
-        evidence: input.evidence ?? [],
-        findings: input.findings ?? [],
-        agentId: input.agentId,
-        independence: input.independence,
-      };
-      runs = [...runs, record].slice(-MAX_GATE_RUNS);
+    // Idempotent replay of an already-recorded result: silent no-op.
+    const replay =
+      input.seq !== undefined &&
+      runs.some(
+        (entry) =>
+          entry.seq === input.seq &&
+          entry.gateId === input.gateId &&
+          entry.taskId === input.taskId &&
+          entry.taskRevision === input.taskRevision,
+      );
+    if (replay) return { run };
+    let seq = input.seq ?? maxSeq(runs) + 1;
+    if (runs.some((entry) => entry.seq === seq)) seq = maxSeq(runs) + 1; // H5: seq never collides
+    let id = input.id ?? `G${seq}`;
+    let bump = 0;
+    while (runs.some((entry) => entry.id === id)) id = `G${seq}x${++bump}`; // H5: ids unique across gates
+    const record: GateRun = {
+      seq,
+      id,
+      gateId: gate.id,
+      kind: gate.kind,
+      taskId: input.taskId,
+      taskRevision: input.taskRevision,
+      digest: input.digest ?? "",
+      state: input.state,
+      by: input.by ?? "plugin",
+      startedAt: now,
+      finishedAt: now,
+      exitCode: input.exitCode,
+      durationMs: input.durationMs,
+      summary: input.summary ?? "",
+      evidence: (input.evidence ?? []).map((entry) => entry.id),
+      findings: input.findings ?? [],
+      independence: input.independence,
+      waiver:
+        input.state === "waived" && input.by === "user"
+          ? { by: "user", reason: input.summary ?? "", at: now }
+          : undefined,
+    };
+    runs.push(record);
+    if (runs.length > MAX_GATE_RUNS) runs.splice(0, runs.length - MAX_GATE_RUNS);
+  }
+
+  const next: Run = {
+    ...run,
+    updatedAt: now,
+    tasks: task ? run.tasks.map((entry) => (entry.id === task.id ? { ...entry } : entry)) : run.tasks,
+    quality: { ...quality, runs },
+  };
+  if (task) {
+    const index = next.tasks.findIndex((entry) => entry.id === task.id);
+    next.tasks[index] = { ...next.tasks[index], verification: recomputeVerification(next, next.tasks[index], now) };
+  }
+  next.quality = { ...next.quality!, status: statusFor(next) };
+  return { run: next };
+}
+
+// ---------------------------------------------------------------------------
+// Status and repair (H3, M2)
+// ---------------------------------------------------------------------------
+
+/**
+ * Quality status derived from the records: needs-human while any pending task
+ * is blocked by an infra-error or a failed review at its fence, or once the
+ * repair budget is spent; otherwise active.
+ */
+function statusFor(run: Run): Exclude<QualityStatus, "off"> {
+  const quality = run.quality!;
+  const pending = pendingGates(run);
+  if (pending.length === 0) return quality.status === "passed" ? "passed" : "active";
+  for (const task of pending) {
+    const fence = fenceOf(task);
+    const records = quality.runs.filter(
+      (entry) =>
+        isTerminal(entry) &&
+        entry.taskId === task.id &&
+        entry.taskRevision === fence.revision &&
+        (fence.digest === undefined || fence.digest === "" || entry.digest === "" || entry.digest === fence.digest),
+    );
+    for (const gate of quality.gates.filter((entry) => entry.required && entry.kind !== "acceptance" && gateApplies(entry, task))) {
+      const record = latestRun(records, gate.id);
+      if (record?.state === "infra-error") return "needs-human";
+      if (gate.kind === "review" && record?.state === "failed") return "needs-human";
     }
   }
-
-  let next: Run = { ...run, quality: { ...quality, runs } };
-  if (task) {
-    const verification = recomputeVerification(task, next.quality!, now);
-    next = { ...next, tasks: next.tasks.map((entry) => (entry.id === task.id ? { ...entry, verification } : entry)) };
-    if (verification.state === "needs-human") next = { ...next, quality: { ...next.quality!, status: "needs-human" } };
-  }
-  return { run: { ...next, updatedAt: now } };
+  if (quality.budget.used >= quality.budget.max) return "needs-human";
+  return quality.status === "passed" ? "passed" : "active";
 }
 
+const needsHuman = (run: Run, now: string): Run => ({
+  ...run,
+  updatedAt: now,
+  quality: { ...run.quality!, status: "needs-human" },
+});
+
 /**
- * Asks for one repair round on a task whose gates failed. Infra errors go straight to "needs-human" and cost no
- * budget; past the budget the run needs a human too. Returns "repair" only when the run actually has budget left.
+ * R3/§3.5: review rejections and infra errors always need a human and never
+ * touch the budget; only a command failure (or findings without a gate run)
+ * inside the budget produces a repair. An empty cause is a protocol violation
+ * — fail closed instead of guessing.
  */
-export function requestRepair(run: Run, taskId: string, cause: { gateRunId?: string; findingIds?: string[] }, now: string): { run: Run; action: "repair" | "needs-human" } {
-  const quality = run.quality;
-  if (!quality || !gatesOn(run)) return { run, action: "needs-human" };
-  if (cause.gateRunId) {
-    const record = quality.runs.find((entry) => entry.id === cause.gateRunId);
-    if (record?.state === "infra-error") return { run: { ...run, updatedAt: now, quality: { ...quality, status: "needs-human" } }, action: "needs-human" };
-  }
-  const max = quality.budget?.max ?? MAX_REPAIRS;
-  const used = quality.budget?.used ?? 0;
-  if (used >= max) return { run: { ...run, updatedAt: now, quality: { ...quality, status: "needs-human" } }, action: "needs-human" };
+export function requestRepair(
+  run: Run,
+  taskId: string,
+  cause: { gateRunId?: string; findingIds?: string[] },
+  now: string,
+): { run: Run; action: "repair" | "needs-human" } {
+  if (!run.quality || !gatesOn(run)) return { run: needsHuman(run, now), action: "needs-human" };
   const task = run.tasks.find((entry) => entry.id === taskId);
-  const repair: RepairRecord = { seq: (quality.repairs.at(-1)?.seq ?? 0) + 1, taskId, revision: task?.verification?.revision ?? 0, by: "plugin", at: now, cause: { gateRunId: cause.gateRunId, findingIds: cause.findingIds ?? [] } };
-  return {
-    run: { ...run, updatedAt: now, quality: { ...quality, repairs: [...quality.repairs, repair], budget: { max, used: used + 1 } } },
-    action: "repair",
+  if (!task) return { run: needsHuman(run, now), action: "needs-human" };
+  const record = cause.gateRunId ? run.quality.runs.find((entry) => entry.id === cause.gateRunId) : undefined;
+  const gate = record ? run.quality.gates.find((entry) => entry.id === record.gateId) : undefined;
+  const reviewRejection = gate?.kind === "review" && (record?.state === "failed" || record?.state === "invalid");
+  const infraError = record?.state === "infra-error";
+  const emptyCause = !cause.gateRunId && !(cause.findingIds && cause.findingIds.length > 0);
+  if (reviewRejection || infraError || emptyCause) {
+    return { run: needsHuman(run, now), action: "needs-human" };
+  }
+  const budget = run.quality.budget;
+  if (budget.used >= budget.max) return { run: needsHuman(run, now), action: "needs-human" };
+  const repair: RepairRecord = {
+    seq: run.quality.repairs.length + 1,
+    taskId,
+    revision: task.verification?.revision ?? 0,
+    by: task.owner ?? "lead",
+    at: now,
+    cause: { gateRunId: cause.gateRunId, findingIds: cause.findingIds ?? [] },
   };
+  const next: Run = {
+    ...run,
+    updatedAt: now,
+    quality: {
+      ...run.quality,
+      repairs: [...run.quality.repairs, repair],
+      budget: { ...budget, used: budget.used + 1 },
+    },
+  };
+  return { run: next, action: "repair" };
 }
 
+// ---------------------------------------------------------------------------
+// Reviewer independence (H2/S1-b)
+// ---------------------------------------------------------------------------
+
 /**
- * Picks who may review a task: anyone who wrote on overlapping files is out (hard), a previous reviewer of the same
- * task is out too but may be fallen back to on a small team ("best-effort" — the audit reports it), and with nobody
- * left the lead decides ("unavailable").
+ * pickReviewer: implementers are never reviewers. Implementers = the task's
+ * owner, everyone who shipped a repair to it, and owners of tasks sharing
+ * files. Fallback to a prior reviewer of the same task is best-effort and is
+ * surfaced as such in the audit — never masked.
  */
-export function pickReviewer(run: Run, taskId: string, candidates: readonly string[]): { agentId: string | null; independence: ReviewerIndependence } {
+export function pickReviewer(
+  run: Run,
+  taskId: string,
+  candidates: string[],
+): { agentId: string | null; independence: ReviewerIndependence } {
   const task = run.tasks.find((entry) => entry.id === taskId);
-  if (!task) return { agentId: null, independence: "unavailable" };
-  const implementers = new Set<string>(task.owner ? [task.owner] : []);
-  for (const other of run.tasks) {
-    if (other.owner && other.id !== task.id && pathsOverlap(other.files, task.files)) implementers.add(other.owner);
+  const implementers = new Set<string>();
+  if (task?.owner) implementers.add(task.owner);
+  if (task) {
+    for (const other of run.tasks) {
+      if (other.id !== taskId && other.owner && pathsOverlap(other.files, task.files)) implementers.add(other.owner);
+    }
   }
-  const reviewers = new Set<string>();
-  for (const record of run.quality?.runs ?? []) {
-    if (record.taskId === taskId && record.agentId !== undefined && run.quality?.gates.find((gate) => gate.id === record.gateId)?.kind === "review") reviewers.add(record.agentId);
-  }
-  const fresh = candidates.find((agentId) => !implementers.has(agentId) && !reviewers.has(agentId));
-  if (fresh !== undefined) return { agentId: fresh, independence: "ok" };
-  const repeat = candidates.find((agentId) => reviewers.has(agentId) && !implementers.has(agentId));
-  if (repeat !== undefined) return { agentId: repeat, independence: "best-effort" };
+  for (const repair of run.quality?.repairs ?? []) if (repair.taskId === taskId) implementers.add(repair.by);
+  const priorReviewers = new Set(
+    (run.quality?.runs ?? [])
+      .filter((record) => record.kind === "review" && record.taskId === taskId && record.by !== "plugin")
+      .map((record) => record.by),
+  );
+  const fresh = candidates.filter((candidate) => !implementers.has(candidate) && !priorReviewers.has(candidate));
+  if (fresh.length > 0) return { agentId: fresh[0]!, independence: "ok" };
+  const revisit = candidates.find((candidate) => priorReviewers.has(candidate) && !implementers.has(candidate));
+  if (revisit !== undefined) return { agentId: revisit, independence: "best-effort" };
   return { agentId: null, independence: "unavailable" };
 }
 
-/**
- * The fail-closed audit of a run's delivery (§8-9): every task done and gate-verified, every acceptance line covered
- * by a passing gate, no forbidden-zone writes, no unresolved blocker/high findings. "needs-human" beats "fail"; a run
- * without gates on fails the audit (callers only audit gated runs; this keeps a stray call honest).
- */
-export function auditDelivery(run: Run, now: string): DeliveryAudit {
-  const quality = run.quality;
-  const scope: QualityScope = {
-    inScope: run.tasks.filter((task) => task.state !== "dropped").flatMap((task) => task.files),
-    outOfScope: [...(run.brief?.outOfScope ?? []), ...(quality?.outOfScope ?? [])],
-    forbidden: quality ? forbiddenOf(run) : [],
-  };
-  const violations: string[] = [];
-  const warnings: string[] = [];
+// ---------------------------------------------------------------------------
+// Delivery audit (B1/B2/H1/H2/M5) — fail-closed
+// ---------------------------------------------------------------------------
 
-  const tasks = run.tasks.map((task) => {
-    const verification = task.verification?.state ?? "pending";
-    return { id: task.id, state: task.state, verification, covered: task.state === "done" && (verification === "passed" || verification === "waived") };
-  });
-  for (const task of tasks) {
-    if (task.state === "todo" || task.state === "doing") violations.push(`${task.id} is ${task.state}`);
-    else if (task.state === "done" && !task.covered) violations.push(`${task.id} is done but not gate-verified (${task.verification})`);
-    // A task the lead dropped was a deliberate call: no gap, never blocks.
-  }
-
-  const coverage: DeliveryAudit["coverage"] = [];
-  (run.brief?.acceptance ?? []).forEach((criterion, index) => {
-    const gateId = `acceptance:${index + 1}`;
-    const state = quality ? latestRun(quality.runs, gateId)?.state ?? "missing" : "missing";
-    coverage.push({ criterion: clip(criterion.trim(), 120), gateId, state });
-  });
-  for (const row of coverage) {
-    if (row.state !== "passed" && row.state !== "waived") violations.push(`acceptance "${row.criterion}" has no passing gate (${row.state})`);
-  }
-  if (!run.brief) violations.push("no brief; acceptance coverage cannot be checked");
-
-  const changedPaths: DeliveryAudit["changedPaths"] = [];
-  const forbidden: string[] = [];
-  for (const evidence of quality?.evidence ?? []) {
-    if (evidence.kind !== "changed-paths") continue;
-    let paths: string[] = [];
-    try {
-      const parsed: unknown = JSON.parse(evidence.content);
-      if (Array.isArray(parsed)) paths = parsed.filter((entry): entry is string => typeof entry === "string");
-    } catch {
-      paths = [];
-    }
-    for (const path of paths) {
-      const classification = classifyPath(path, scope);
-      if (!changedPaths.some((row) => row.path === path)) changedPaths.push({ path, classification });
-      if (classification === "forbidden" || classification === "illegal") {
-        if (!forbidden.includes(path)) forbidden.push(path);
+const countFindings = (records: GateRun[]): DeliveryAudit["findings"] => {
+  const counts = { blocker: 0, high: 0, medium: 0, low: 0 };
+  for (const record of records) {
+    for (const finding of record.findings) {
+      if (finding.resolved) continue;
+      if (finding.severity === "blocker" || finding.severity === "high" || finding.severity === "medium" || finding.severity === "low") {
+        counts[finding.severity] += 1;
       }
     }
   }
-  for (const path of forbidden) violations.push(`${path} is in a forbidden zone`);
+  return counts;
+};
 
-  const findings: DeliveryAudit["findings"] = [];
-  let blockers = 0;
-  for (const record of quality?.runs ?? []) {
-    for (const finding of record.findings) {
-      findings.push({ id: finding.id, gateId: record.gateId, severity: finding.severity, resolved: finding.resolved === true });
-      if (finding.resolved !== true && (finding.severity === "blocker" || finding.severity === "high")) blockers += 1;
+export function auditDelivery(run: Run, now: string): DeliveryAudit {
+  const quality = run.quality;
+  const enabled = quality !== undefined && gatesOn(run);
+  const violations: string[] = [];
+  const warnings: string[] = [];
+  let needsHuman = false;
+  if (quality?.status === "needs-human") needsHuman = true; // S1-a: the audit never passes a needs-human run
+  if (!enabled) violations.push("quality gates are off");
+
+  const inScope = run.tasks.filter((task) => task.state !== "dropped").flatMap((task) => task.files);
+  const scope: QualityScope = {
+    inScope,
+    outOfScope: [...(run.brief?.outOfScope ?? []), ...(quality?.outOfScope ?? [])],
+    forbidden: enabled ? forbiddenOf(run) : [],
+  };
+
+  const tasks = run.tasks.map((task) => {
+    const verification = verificationOf(run, task);
+    const gaps: string[] = [];
+    if (task.state === "todo" || task.state === "doing") gaps.push(`task is ${task.state}`);
+    else if (task.state === "done" && enabled && verification !== "passed" && verification !== "waived") {
+      gaps.push(`done but not gate-verified (${verification})`);
+    }
+    if (verification === "needs-human") needsHuman = true;
+    return { id: task.id, state: task.state, verification, covered: true, gaps };
+  });
+  // Surface every per-task gap in the audit's top-level list (M5: gaps must be
+  // visible without reading per-task detail).
+  for (const task of tasks) for (const gap of task.gaps) violations.push(`${task.id}: ${gap}`);
+
+  // Review coverage (H1): recomputed from the records at each task's fence.
+  for (const task of run.tasks) {
+    const reviewGates = enabled
+      ? quality!.gates.filter((gate) => gate.required && gate.kind === "review" && gateApplies(gate, task))
+      : [];
+    if (task.state !== "done" || reviewGates.length === 0) continue;
+    const fence = fenceOf(task);
+    const records = quality!.runs.filter(
+      (entry) =>
+        isTerminal(entry) &&
+        entry.taskId === task.id &&
+        entry.taskRevision === fence.revision &&
+        (fence.digest === undefined || fence.digest === "" || entry.digest === "" || entry.digest === fence.digest),
+    );
+    for (const gate of reviewGates) {
+      const record = latestRun(records, gate.id);
+      if (record === undefined || record.state === "stale") {
+        const gap = `${task.id}: review gate ${gate.id} has no valid result`;
+        violations.push(gap);
+        tasks.find((entry) => entry.id === task.id)?.gaps.push(gap);
+        continue;
+      }
+      if (record.state === "passed") {
+        const coverage = reviewCovers(run, record, task);
+        const row = tasks.find((entry) => entry.id === task.id);
+        if (row) row.covered = coverage.ok;
+        for (const gap of coverage.gaps) {
+          const text = `${task.id}: ${gap}`;
+          violations.push(text);
+          row?.gaps.push(text);
+        }
+      } else if (record.state !== "waived") {
+        const gap = `${task.id}: review gate ${gate.id} ended as ${record.state}`;
+        violations.push(gap);
+        tasks.find((entry) => entry.id === task.id)?.gaps.push(gap);
+      }
     }
   }
-  if (blockers) violations.push(`${blockers} unresolved blocker/high finding(s)`);
 
-  for (const gate of quality?.gates ?? []) {
-    if (gate.required) continue;
-    const state = latestRun(quality?.runs ?? [], gate.id)?.state;
-    if (state === "failed" || state === "invalid") warnings.push(`gate "${gate.id}" failed (non-blocking)`);
+  // Independence (H2): surfaced, never masked.
+  for (const record of quality?.runs ?? []) {
+    if (record.kind === "review" && record.state === "passed" && record.independence && record.independence !== "ok") {
+      violations.push(`${record.taskId ?? "run"}: ${record.id} reviewed by ${record.by} without independence (${record.independence})`);
+      needsHuman = true;
+    }
   }
 
-  const needsHuman =
-    quality?.status === "needs-human" ||
-    tasks.some((task) => task.verification === "needs-human") ||
-    (quality?.runs ?? []).some((record) => record.state === "infra-error");
-  const verdict: DeliveryAudit["verdict"] = !quality || !gatesOn(run) ? "fail" : needsHuman ? "needs-human" : violations.length ? "fail" : "pass";
-  if (!quality || !gatesOn(run)) violations.unshift("quality gates are off");
+  // Acceptance coverage.
+  const coverage: DeliveryAudit["coverage"] = [];
+  if (enabled) {
+    for (const gate of quality!.gates.filter((entry) => entry.kind === "acceptance")) {
+      const records = quality!.runs.filter((entry) => entry.gateId === gate.id && isTerminal(entry));
+      const record = records.sort(byArrival).at(-1);
+      const state: GateState | "missing" = record?.state ?? "missing";
+      coverage.push({ criterion: gate.title, gateId: gate.id, state });
+      if (state === "missing") violations.push(`acceptance "${gate.title}" (${gate.id}) has no result`);
+      else if (state === "infra-error") {
+        needsHuman = true;
+        violations.push(`acceptance "${gate.title}" (${gate.id}) hit an infra error`);
+      } else if (state === "failed" || state === "invalid") violations.push(`acceptance "${gate.title}" (${gate.id}) ${state}`);
+    }
+  }
 
-  return { at: now, verdict, tasks, coverage, changedPaths, forbidden, findings, gaps: [...violations, ...warnings] };
+  // Changed paths (B2): malformed captures fail; out-of-scope fails unless the
+  // team allowlisted the path; protected zones never release; illegal always fails.
+  const changedPaths: DeliveryAudit["changedPaths"] = [];
+  const blocked: string[] = [];
+  const released = quality?.allowedArtifacts ?? [];
+  const isReleased = (path: string): boolean => released.some((pattern) => matchPath(pattern, path) || matchPath(path, pattern));
+  for (const entry of quality?.evidence ?? []) {
+    if (entry.kind !== "changed-paths") continue;
+    let paths: string[] | null = null;
+    try {
+      const parsed: unknown = JSON.parse(entry.content ?? "");
+      if (Array.isArray(parsed) && parsed.every((item) => typeof item === "string")) paths = parsed as string[];
+    } catch {
+      paths = null;
+    }
+    if (paths === null) {
+      violations.push(`changed-paths evidence ${entry.id} is malformed`);
+      continue;
+    }
+    for (const path of paths) {
+      const classification = classifyPath(path, scope);
+      changedPaths.push({ path, classification });
+      if (classification === "illegal") violations.push(`${path} is illegal (escapes the workspace)`);
+      else if (classification === "forbidden") violations.push(`${path} is forbidden`);
+      else if (classification === "out-of-scope" && !isReleased(path)) violations.push(`${path} is out of scope`);
+      if (classification === "forbidden" || (classification === "out-of-scope" && !isReleased(path))) blocked.push(path);
+    }
+  }
+
+  // Unresolved findings (blocker/high block; medium/low are warnings).
+  const findings = countFindings(quality?.runs ?? []);
+  if (findings.blocker + findings.high > 0) violations.push(`${findings.blocker + findings.high} unresolved blocker/high finding(s)`);
+
+  // Required gates with no results at all.
+  for (const gate of quality?.gates ?? []) {
+    if (gate.kind === "acceptance" || !gate.required) continue;
+    if (!quality!.runs.some((record) => record.gateId === gate.id)) violations.push(`gate "${gate.id}" has no results`);
+  }
+  // Non-blocking gate failures are warnings.
+  for (const record of quality?.runs ?? []) {
+    const gate = quality!.gates.find((entry) => entry.id === record.gateId);
+    const task = record.taskId === null ? undefined : run.tasks.find((entry) => entry.id === record.taskId);
+    const superseded = task !== undefined && verificationOf(run, task) === "passed";
+    if ((record.state === "failed" || record.state === "invalid") && (gate?.required === false || superseded)) {
+      warnings.push(`gate ${record.gateId} failed (non-blocking)`);
+    }
+  }
+
+  const verdict: DeliveryAudit["verdict"] = !enabled ? "fail" : needsHuman ? "needs-human" : violations.length > 0 ? "fail" : "pass";
+  return {
+    at: now,
+    by: "plugin",
+    verdict,
+    tasks,
+    coverage,
+    changedPaths,
+    forbidden: blocked,
+    findings,
+    gaps: [...violations, ...warnings],
+  };
 }
 
-/**
- * The flow events between two states of a run's quality model (compare flow.ts's traceRun): gate results by their id,
- * new evidence, new repairs, status flips, and a fresh audit. Transient states (queued, running) log nothing.
- */
+// ---------------------------------------------------------------------------
+// Trace (L1: repair events go to the repairer)
+// ---------------------------------------------------------------------------
+
 export function traceQuality(before: Run | null, after: Run): NewEvent[] {
   const events: NewEvent[] = [];
-  const prior = before?.quality;
+  const prev = before?.quality;
   const quality = after.quality;
   if (!quality) return events;
-  const add = (component: RunComponent, action: FlowAction, direction: "in" | "out", from: FlowParty, to: string[] = [], subject = "", note = "") =>
-    events.push({ component, action, direction, from, to, subject, note });
-
   for (const record of quality.runs) {
-    const old = prior?.runs.find((entry) => entry.id === record.id);
-    if (old && old.state === record.state) continue;
-    if (record.state === "queued" || record.state === "running") continue;
-    const subject = record.taskId ?? record.gateId;
-    const note = clip(`${record.gateId}${record.summary ? `: ${record.summary}` : ""}`, 160);
-    if (record.state === "passed") add("gates", "verify", "in", record.agentId ?? "plugin", [], subject, note);
-    else if (record.state === "failed" || record.state === "invalid" || record.state === "infra-error") add("gates", "fail", "in", record.agentId ?? record.by ?? "plugin", [], subject, note);
-    else if (record.state === "waived") add("gates", "waive", "in", "user", [], subject, note);
-    else if (record.state === "stale") add("gates", "stale", "in", "plugin", [], subject, note);
+    const was = prev?.runs.find((entry) => entry.id === record.id);
+    if (was && was.state === record.state) continue;
+    if (record.state === "passed") events.push({ component: "gates", action: "verify", direction: "in", from: record.by, to: record.taskId ? [record.taskId] : [], subject: record.taskId ?? record.gateId, note: `${record.gateId}: ${record.summary}` });
+    else if (record.state === "failed") events.push({ component: "gates", action: "fail", direction: "in", from: record.by, to: record.taskId ? [record.taskId] : [], subject: record.taskId ?? record.gateId, note: `${record.gateId}: ${record.summary}` });
+    else if (record.state === "waived") events.push({ component: "gates", action: "waive", direction: "in", from: "user", to: [], subject: record.gateId, note: record.summary });
+    else if (record.state === "stale") events.push({ component: "gates", action: "stale", direction: "in", from: record.by, to: [], subject: record.gateId, note: record.summary });
   }
-  const hadEvidence = new Set(prior?.evidence.map((entry) => entry.id) ?? []);
-  for (const evidence of quality.evidence) {
-    if (!hadEvidence.has(evidence.id)) add("evidence", "verify", "in", evidence.by || "plugin", [], evidence.id, clip(evidence.kind, 60));
-  }
-  const hadRepairs = new Set(prior?.repairs.map((entry) => entry.seq) ?? []);
   for (const repair of quality.repairs) {
-    if (!hadRepairs.has(repair.seq)) add("gates", "repair", "in", repair.by || "plugin", [], repair.taskId, clip(repair.cause.gateRunId ?? "", 60));
+    if (prev?.repairs.some((entry) => entry.seq === repair.seq)) continue;
+    // L1 (§3.7): the repair request goes to the agent that will repair.
+    events.push({ component: "gates", action: "repair", direction: "out", from: "plugin", to: [repair.by], subject: repair.taskId, note: `repair #${repair.seq}` });
   }
-  if (quality.status !== prior?.status) {
-    if (quality.status === "needs-human") add("gates", "attention", "in", "plugin", [], "", "needs-human");
-    else if (quality.status === "active" && prior?.status === "needs-human") add("gates", "resume", "in", "user", [], "", "");
+  for (const entry of quality.evidence) {
+    if (prev?.evidence.some((captured) => captured.id === entry.id)) continue;
+    events.push({ component: "evidence", action: "verify", direction: "in", from: entry.capturedBy, to: [], subject: entry.id, note: entry.kind });
   }
-  if (quality.audit && quality.audit !== prior?.audit) add("audit", "audit", "in", "plugin", [], quality.audit.verdict, "");
+  if (quality.audit && !prev?.audit) {
+    events.push({
+      component: "audit",
+      action: quality.audit.verdict === "pass" ? "verify" : quality.audit.verdict === "needs-human" ? "attention" : "fail",
+      direction: "in",
+      from: "plugin",
+      to: [],
+      subject: "delivery",
+      note: quality.audit.verdict,
+    });
+  }
+  if (quality.status === "needs-human" && prev && prev.status !== "needs-human") {
+    events.push({ component: "gates", action: "attention", direction: "out", from: "plugin", to: [], subject: "quality", note: "needs-human" });
+  } else if (quality.status === "active" && prev?.status === "needs-human") {
+    events.push({ component: "gates", action: "resume", direction: "out", from: "plugin", to: [], subject: "quality", note: "back to active" });
+  }
   return events;
 }
 
-/**
- * Fills a run's quality model read from disk: defaults for everything absent, unknown fields kept (an older plugin
- * reading a newer run loses nothing — normalizeRun spreads first and this only adds). A run without a quality model
- * keeps having none.
- */
-export function normalizeQuality(value: unknown): RunQuality | undefined {
-  if (value === undefined || value === null || typeof value !== "object" || Array.isArray(value)) return undefined;
-  const quality = value as Partial<RunQuality>;
+// ---------------------------------------------------------------------------
+// Normalization
+// ---------------------------------------------------------------------------
+
+/** Maps legacy shapes onto the §3.2 contract so old runs stay readable. */
+export function normalizeQuality(quality: unknown): RunQuality {
+  const q = (typeof quality === "object" && quality !== null ? quality : {}) as Record<string, unknown>;
+  const budget = (typeof q.budget === "object" && q.budget !== null ? q.budget : {}) as Record<string, unknown>;
+  const gates = (Array.isArray(q.gates) ? q.gates : []).map((entry) => {
+    const gate = entry as Record<string, unknown>;
+    return { ...gate, title: typeof gate.title === "string" && gate.title.trim() ? gate.title : String(gate.id ?? ""), required: gate.required !== false };
+  }) as GateSpec[];
+  const kindOf = (gateId: unknown): GateKind =>
+    gates.find((gate) => gate.id === gateId)?.kind ?? "command";
+  const runs = (Array.isArray(q.runs) ? q.runs : []).map((entry) => {
+    const record = entry as Record<string, unknown>;
+    const findings = (Array.isArray(record.findings) ? record.findings : []).map((item) => {
+      const finding = item as Record<string, unknown>;
+      const severity = finding.severity === "blocker" || finding.severity === "high" || finding.severity === "medium" || finding.severity === "low" ? finding.severity : "low";
+      return { ...finding, severity, problem: typeof finding.problem === "string" ? finding.problem : String(finding.message ?? ""), resolved: finding.resolved === true };
+    }) as Finding[];
+    return {
+      ...record,
+      kind: kindOf(record.gateId),
+      digest: typeof record.digest === "string" ? record.digest : "",
+      summary: typeof record.summary === "string" ? record.summary : "",
+      by: typeof record.by === "string" && record.by ? record.by : typeof record.agentId === "string" && record.agentId ? record.agentId : "plugin",
+      startedAt: typeof record.startedAt === "string" ? record.startedAt : "",
+      evidence: Array.isArray(record.evidence) ? record.evidence : [],
+      findings,
+    };
+  }) as GateRun[];
+  const evidence = (Array.isArray(q.evidence) ? q.evidence : []).map((item) => {
+    const entry = item as Record<string, unknown>;
+    const kind = entry.kind === "gate-output" || entry.kind === "artifact-digest" || entry.kind === "changed-paths" || entry.kind === "review" || entry.kind === "waiver" || entry.kind === "attestation"
+      ? entry.kind
+      : entry.kind === "log-tail" || entry.kind === "exit-code"
+        ? "gate-output"
+        : "attestation";
+    return {
+      ...entry,
+      kind,
+      capturedAt: typeof entry.capturedAt === "string" ? entry.capturedAt : typeof entry.at === "string" ? entry.at : "",
+      capturedBy: typeof entry.capturedBy === "string" && entry.capturedBy ? entry.capturedBy : typeof entry.by === "string" && entry.by ? entry.by : "plugin",
+    };
+  }) as Evidence[];
+  const repairs = (Array.isArray(q.repairs) ? q.repairs : []).map((item) => {
+    const repair = item as Record<string, unknown>;
+    const cause = (typeof repair.cause === "object" && repair.cause !== null ? repair.cause : {}) as Record<string, unknown>;
+    return { ...repair, cause: { gateRunId: cause.gateRunId as string | undefined, findingIds: Array.isArray(cause.findingIds) ? cause.findingIds : [] } };
+  }) as RepairRecord[];
+  const base = q as Partial<RunQuality>;
   return {
-    ...quality,
-    version: typeof quality.version === "number" ? quality.version : QUALITY_VERSION,
-    status: quality.status ?? "active",
-    gates: Array.isArray(quality.gates) ? quality.gates : [],
-    runs: Array.isArray(quality.runs) ? quality.runs : [],
-    evidence: Array.isArray(quality.evidence) ? quality.evidence : [],
-    repairs: Array.isArray(quality.repairs) ? quality.repairs : [],
-    outOfScope: Array.isArray(quality.outOfScope) ? quality.outOfScope : [],
-    allowedArtifacts: Array.isArray(quality.allowedArtifacts) ? quality.allowedArtifacts : [],
-    budget: { max: quality.budget?.max ?? MAX_REPAIRS, used: quality.budget?.used ?? 0 },
+    ...base,
+    version: QUALITY_VERSION,
+    outOfScope: Array.isArray(base.outOfScope) ? base.outOfScope : [],
+    allowedArtifacts: Array.isArray(base.allowedArtifacts) ? base.allowedArtifacts : [],
+    gates,
+    runs,
+    evidence,
+    repairs,
+    budget: {
+      max: typeof budget.max === "number" ? budget.max : MAX_REPAIRS,
+      used: typeof budget.used === "number" ? budget.used : 0,
+    },
+    status: base.status === "off" || base.status === "needs-human" || base.status === "passed" ? base.status : "active",
   };
 }
